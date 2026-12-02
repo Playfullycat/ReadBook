@@ -1,0 +1,605 @@
+import crypto from 'node:crypto';
+import {
+  joinTokens,
+  splitIndicesToChunks,
+  type ChunkCritiqueResponse,
+  type PhraseLookupInput,
+  type PhraseLookupResponse,
+  type PreprocessMode,
+  type SentenceAnalysisResponse,
+  type SentenceChunk,
+  type SentenceGrammar,
+  type SentencePhrase,
+  type SentenceRecord
+} from '@readbook/shared';
+import type { DatabaseContext } from '../db/index.js';
+import type { SettingsService, AiRuntimeConfig } from './settings.service.js';
+import {
+  alignPhrasesToTokens,
+  analyzeSentencesBatchWithAi,
+  buildLocalFallbackAnalysis,
+  lookupSpanWithAi,
+  meetsAnalysisLevel,
+  type ActivePreprocessMode,
+  type AnalyzedSentencePayload
+} from '../lib/chunk-analyzer.js';
+import { enhanceCritiqueWithAi, evaluateChunkSplits } from '../lib/chunk-critique.js';
+import { detectLocalPhrasesInTokens } from '../lib/local-phrases.js';
+
+interface SentenceDbRow {
+  id: string;
+  chapter_id: string;
+  paragraph_index: number;
+  sentence_index: number;
+  text: string;
+  tokens_json: string;
+  ai_chunks_json: string | null;
+  user_chunks_json: string | null;
+  active_chunk_source: 'ai' | 'user';
+  phrases_json: string | null;
+  translation: string | null;
+  grammar_json: string | null;
+  analyzed_level: PreprocessMode;
+}
+
+function safeParseJson<T>(raw: string | null): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function mapSentenceRow(row: SentenceDbRow): SentenceRecord {
+  return {
+    id: row.id,
+    chapterId: row.chapter_id,
+    paragraphIndex: Number(row.paragraph_index),
+    sentenceIndex: Number(row.sentence_index),
+    text: row.text,
+    tokens: safeParseJson<string[]>(row.tokens_json) ?? [],
+    aiChunks: safeParseJson<SentenceChunk[]>(row.ai_chunks_json),
+    userChunks: safeParseJson<SentenceChunk[]>(row.user_chunks_json),
+    activeChunkSource: row.active_chunk_source,
+    phrases: safeParseJson<SentencePhrase[]>(row.phrases_json),
+    translation: row.translation,
+    grammar: safeParseJson<SentenceGrammar>(row.grammar_json),
+    analyzedLevel: row.analyzed_level
+  };
+}
+
+export function isAiReady(ai: AiRuntimeConfig): boolean {
+  if (!ai.baseUrl.trim()) return false;
+  if (ai.apiKey.trim().length > 0) return true;
+  // Local Ollama / self-hosted endpoints often do not require an API key
+  return /localhost|127\.0\.0\.1|ollama|host\.docker\.internal/i.test(ai.baseUrl);
+}
+
+export class AnalysisService {
+  constructor(
+    private readonly dbCtx: DatabaseContext,
+    private readonly settingsService: SettingsService,
+    private readonly fetchImpl?: typeof fetch
+  ) {}
+
+  getSentenceRecord(sentenceId: string): SentenceRecord | null {
+    const row = this.dbCtx.db
+      .prepare('SELECT * FROM sentences WHERE id = ?')
+      .get(sentenceId) as unknown as SentenceDbRow | undefined;
+    return row ? mapSentenceRow(row) : null;
+  }
+
+  saveSentenceAnalysis(
+    sentenceId: string,
+    payload: AnalyzedSentencePayload,
+    mode: ActivePreprocessMode
+  ): SentenceRecord | null {
+    const existing = this.getSentenceRecord(sentenceId);
+    if (!existing) return null;
+
+    const mergedTranslation = payload.translation ?? existing.translation;
+    const mergedGrammar = payload.grammar ?? existing.grammar;
+    const nextLevel: PreprocessMode = meetsAnalysisLevel(existing.analyzedLevel, mode)
+      ? existing.analyzedLevel
+      : mode;
+
+    this.dbCtx.db
+      .prepare(
+        `UPDATE sentences
+         SET ai_chunks_json = ?,
+             phrases_json = ?,
+             translation = ?,
+             grammar_json = ?,
+             analyzed_level = ?,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      )
+      .run(
+        JSON.stringify(payload.chunks),
+        JSON.stringify(payload.phrases),
+        mergedTranslation,
+        mergedGrammar ? JSON.stringify(mergedGrammar) : null,
+        nextLevel,
+        sentenceId
+      );
+
+    return this.getSentenceRecord(sentenceId);
+  }
+
+  recomputeChapterAndBookStatus(chapterId: string): {
+    bookId: string;
+    chapterIndex: number;
+    chapterStatus: string;
+  } | null {
+    const chapter = this.dbCtx.db
+      .prepare('SELECT id, book_id, chapter_index FROM chapters WHERE id = ?')
+      .get(chapterId) as { id: string; book_id: string; chapter_index: number } | undefined;
+
+    if (!chapter) return null;
+
+    const stats = this.dbCtx.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN analyzed_level != 'none' THEN 1 ELSE 0 END) AS done,
+           MAX(CASE analyzed_level
+             WHEN 'deep' THEN 3
+             WHEN 'standard' THEN 2
+             WHEN 'light' THEN 1
+             ELSE 0 END) AS max_rank
+         FROM sentences
+         WHERE chapter_id = ?`
+      )
+      .get(chapterId) as { total: number; done: number; max_rank: number };
+
+    const total = Number(stats.total);
+    const done = Number(stats.done);
+    const maxRank = Number(stats.max_rank);
+    const levelMap: PreprocessMode[] = ['none', 'light', 'standard', 'deep'];
+    const analysisLevel = levelMap[maxRank] ?? 'none';
+
+    const chapterStatus =
+      total === 0 || done === 0 ? 'none' : done >= total ? 'done' : 'partial';
+
+    this.dbCtx.db
+      .prepare(
+        `UPDATE chapters
+         SET analysis_status = ?, analysis_level = ?, updated_at = datetime('now')
+         WHERE id = ?`
+      )
+      .run(chapterStatus, analysisLevel, chapterId);
+
+    // Recompute book-level preprocess status
+    const bookStats = this.dbCtx.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_ch,
+           SUM(CASE WHEN analysis_status = 'done' THEN 1 ELSE 0 END) AS done_ch,
+           SUM(CASE WHEN analysis_status IN ('partial', 'done') THEN 1 ELSE 0 END) AS touched_ch
+         FROM chapters
+         WHERE book_id = ?`
+      )
+      .get(chapter.book_id) as { total_ch: number; done_ch: number; touched_ch: number };
+
+    const totalCh = Number(bookStats.total_ch);
+    const doneCh = Number(bookStats.done_ch);
+    const touchedCh = Number(bookStats.touched_ch);
+    const bookStatus =
+      touchedCh === 0 ? 'none' : doneCh >= totalCh && totalCh > 0 ? 'done' : 'partial';
+
+    this.dbCtx.db
+      .prepare(
+        `UPDATE books
+         SET preprocess_status = ?, updated_at = datetime('now')
+         WHERE id = ?`
+      )
+      .run(bookStatus, chapter.book_id);
+
+    return {
+      bookId: chapter.book_id,
+      chapterIndex: Number(chapter.chapter_index),
+      chapterStatus
+    };
+  }
+
+  async analyzeSentenceOnDemand(
+    sentenceId: string,
+    mode: ActivePreprocessMode = 'standard',
+    force = false
+  ): Promise<SentenceAnalysisResponse> {
+    const startedAt = Date.now();
+    const sentence = this.getSentenceRecord(sentenceId);
+    if (!sentence) {
+      throw new Error('句子不存在');
+    }
+
+    if (!force && sentence.aiChunks && meetsAnalysisLevel(sentence.analyzedLevel, mode)) {
+      return {
+        sentence,
+        cached: true,
+        source: 'sqlite_cache',
+        latencyMs: Date.now() - startedAt
+      };
+    }
+
+    const ai = this.settingsService.getAiRuntimeConfig();
+    if (!isAiReady(ai)) {
+      throw new Error('尚未配置 AI API Key，请先前往「系统设置」配置模型接口');
+    }
+
+    const model = mode === 'deep' ? ai.strongModel : ai.fastModel;
+    const batchMap = await analyzeSentencesBatchWithAi({
+      sentences: [{ id: sentence.id, text: sentence.text, tokens: sentence.tokens }],
+      mode,
+      baseUrl: ai.baseUrl,
+      apiKey: ai.apiKey,
+      model,
+      timeoutMs: ai.timeoutMs,
+      fetchImpl: this.fetchImpl
+    });
+
+    const analyzed = batchMap.get(sentence.id);
+    if (!analyzed) {
+      throw new Error('AI 未返回该句的分析结果，请稍后重试');
+    }
+
+    const updated = this.saveSentenceAnalysis(sentence.id, analyzed, mode)!;
+    this.recomputeChapterAndBookStatus(sentence.chapterId);
+
+    return {
+      sentence: updated,
+      cached: false,
+      source: 'ai',
+      latencyMs: Date.now() - startedAt
+    };
+  }
+
+  private getPhraseCache(normalizedPhrase: string, contextHash: string): PhraseLookupResponse | null {
+    const row = this.dbCtx.db
+      .prepare(
+        'SELECT result_json FROM phrase_cache WHERE normalized_phrase = ? AND context_hash = ?'
+      )
+      .get(normalizedPhrase, contextHash) as { result_json: string } | undefined;
+    if (!row) return null;
+    return safeParseJson<PhraseLookupResponse>(row.result_json);
+  }
+
+  private setPhraseCache(
+    normalizedPhrase: string,
+    contextHash: string,
+    payload: PhraseLookupResponse
+  ): void {
+    this.dbCtx.db
+      .prepare(
+        `INSERT INTO phrase_cache (id, normalized_phrase, context_hash, result_json)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(normalized_phrase, context_hash) DO UPDATE SET
+           result_json = excluded.result_json,
+           created_at = datetime('now')`
+      )
+      .run(crypto.randomUUID(), normalizedPhrase, contextHash, JSON.stringify(payload));
+  }
+
+  async lookupPhraseOrWord(input: PhraseLookupInput): Promise<PhraseLookupResponse> {
+    const startedAt = Date.now();
+    const sentence = this.getSentenceRecord(input.sentenceId);
+    if (!sentence) {
+      throw new Error('句子不存在');
+    }
+
+    const tokens = sentence.tokens;
+    if (tokens.length === 0) {
+      throw new Error('该句没有可查询的词元');
+    }
+
+    const activeChunks =
+      sentence.activeChunkSource === 'user' && sentence.userChunks
+        ? sentence.userChunks
+        : sentence.aiChunks;
+
+    const findChunk = (idx: number): SentenceChunk | null =>
+      activeChunks?.find((ch) => idx >= ch.start && idx <= ch.end) ?? null;
+
+    const hasCustomSpan =
+      input.spanStart !== undefined &&
+      input.spanEnd !== undefined &&
+      input.spanEnd >= input.spanStart &&
+      input.spanEnd < tokens.length;
+
+    // 1. Instant hit from preprocessed/stored phrases (Phrase-First Priority!)
+    if (!hasCustomSpan && !input.preferWordOnly && sentence.phrases && sentence.phrases.length > 0) {
+      const hit = sentence.phrases.find(
+        (p) => input.tokenIndex >= p.start && input.tokenIndex <= p.end
+      );
+      if (hit) {
+        return {
+          sentenceId: sentence.id,
+          matchedType: 'phrase',
+          start: hit.start,
+          end: hit.end,
+          text: hit.text,
+          lemma: hit.lemma,
+          category: hit.type,
+          meaning: hit.meaning,
+          note: hit.note,
+          chunk: findChunk(input.tokenIndex),
+          phrase: hit,
+          sentenceTranslation: sentence.translation,
+          sentenceGrammar: sentence.grammar,
+          source: 'preprocessed',
+          latencyMs: Date.now() - startedAt
+        };
+      }
+    }
+
+    const spanStart = hasCustomSpan ? input.spanStart! : Math.min(input.tokenIndex, tokens.length - 1);
+    const spanEnd = hasCustomSpan ? input.spanEnd! : spanStart;
+    const targetText = joinTokens(tokens.slice(spanStart, spanEnd + 1));
+
+    // 2. Check SQLite phrase_cache for this exact target + sentence context
+    const normalizedKey = `${input.preferWordOnly ? 'w:' : 'p:'}${targetText.toLowerCase().trim()}`;
+    const contextHash = crypto
+      .createHash('sha256')
+      .update(sentence.text)
+      .digest('hex')
+      .slice(0, 16);
+
+    const cached = this.getPhraseCache(normalizedKey, contextHash);
+    if (cached) {
+      return {
+        ...cached,
+        sentenceId: sentence.id,
+        chunk: findChunk(spanStart),
+        sentenceTranslation: sentence.translation,
+        sentenceGrammar: sentence.grammar,
+        source: 'phrase_cache',
+        latencyMs: Date.now() - startedAt
+      };
+    }
+
+    // 3. Check local curated collocation dictionary (instant fallback if AI isn't configured)
+    const ai = this.settingsService.getAiRuntimeConfig();
+    if (!hasCustomSpan && !input.preferWordOnly) {
+      const localPhrases = detectLocalPhrasesInTokens(tokens);
+      const localHit = localPhrases.find(
+        (p) => input.tokenIndex >= p.start && input.tokenIndex <= p.end
+      );
+      if (localHit && !isAiReady(ai)) {
+        return {
+          sentenceId: sentence.id,
+          matchedType: 'phrase',
+          start: localHit.start,
+          end: localHit.end,
+          text: localHit.text,
+          lemma: localHit.lemma,
+          category: localHit.type,
+          meaning: localHit.meaning,
+          note: localHit.note,
+          chunk: findChunk(input.tokenIndex),
+          phrase: localHit,
+          sentenceTranslation: sentence.translation,
+          sentenceGrammar: sentence.grammar,
+          source: 'local_fallback',
+          latencyMs: Date.now() - startedAt
+        };
+      }
+    }
+
+    // 4. Live AI contextual lookup (recognizes multi-word phrases even for un-preprocessed books!)
+    if (!isAiReady(ai)) {
+      throw new Error('尚未配置 AI API Key，请前往「系统设置」配置接口，或点击内置高频词组体验离线识别');
+    }
+
+    const aiRes = await lookupSpanWithAi({
+      sentenceText: sentence.text,
+      targetText,
+      preferWordOnly: input.preferWordOnly && !hasCustomSpan,
+      baseUrl: ai.baseUrl,
+      apiKey: ai.apiKey,
+      model: ai.fastModel,
+      timeoutMs: ai.timeoutMs,
+      fetchImpl: this.fetchImpl
+    });
+
+    let matchedStart = spanStart;
+    let matchedEnd = spanEnd;
+    let matchedPhrase: SentencePhrase | null = null;
+
+    if (aiRes.matchedType === 'phrase' && !input.preferWordOnly) {
+      const aligned = alignPhrasesToTokens(
+        tokens,
+        [
+          {
+            start: spanStart,
+            text: aiRes.text,
+            lemma: aiRes.lemma,
+            type: aiRes.category,
+            meaning: aiRes.meaning,
+            note: aiRes.note
+          }
+        ],
+        false
+      );
+      if (aligned.length > 0) {
+        matchedPhrase = aligned[0];
+        matchedStart = matchedPhrase.start;
+        matchedEnd = matchedPhrase.end;
+
+        // Persist discovered phrase into sentence.phrases_json so future clicks on any word in it are 0ms instant!
+        const existingPhrases = sentence.phrases ?? [];
+        const alreadyCovered = existingPhrases.some(
+          (p) => p.start === matchedPhrase!.start && p.end === matchedPhrase!.end
+        );
+        if (!alreadyCovered) {
+          const merged = [...existingPhrases, matchedPhrase].sort((a, b) => a.start - b.start);
+          this.dbCtx.db
+            .prepare(`UPDATE sentences SET phrases_json = ?, updated_at = datetime('now') WHERE id = ?`)
+            .run(JSON.stringify(merged), sentence.id);
+        }
+      }
+    }
+
+    const response: PhraseLookupResponse = {
+      sentenceId: sentence.id,
+      matchedType: matchedPhrase ? 'phrase' : hasCustomSpan && spanEnd > spanStart ? 'phrase' : 'word',
+      start: matchedStart,
+      end: matchedEnd,
+      text: matchedPhrase ? matchedPhrase.text : aiRes.text,
+      lemma: aiRes.lemma,
+      category: aiRes.category,
+      meaning: aiRes.meaning,
+      note: aiRes.note,
+      wordMeaning: aiRes.wordMeaning,
+      chunk: findChunk(matchedStart),
+      phrase: matchedPhrase,
+      sentenceTranslation: sentence.translation,
+      sentenceGrammar: sentence.grammar,
+      source: 'ai_live',
+      latencyMs: Date.now() - startedAt
+    };
+
+    this.setPhraseCache(normalizedKey, contextHash, response);
+    return response;
+  }
+
+  saveUserChunks(sentenceId: string, splitIndices: number[]): SentenceRecord {
+    const sentence = this.getSentenceRecord(sentenceId);
+    if (!sentence) {
+      throw new Error('句子不存在');
+    }
+
+    const userChunks = splitIndicesToChunks(sentence.tokens.length, splitIndices);
+    this.dbCtx.db
+      .prepare(
+        `UPDATE sentences
+         SET user_chunks_json = ?,
+             active_chunk_source = 'user',
+             updated_at = datetime('now')
+         WHERE id = ?`
+      )
+      .run(JSON.stringify(userChunks), sentenceId);
+
+    return this.getSentenceRecord(sentenceId)!;
+  }
+
+  switchChunkSource(
+    sentenceId: string,
+    source: 'ai' | 'user',
+    resetUser = false
+  ): SentenceRecord {
+    const sentence = this.getSentenceRecord(sentenceId);
+    if (!sentence) {
+      throw new Error('句子不存在');
+    }
+
+    if (resetUser) {
+      this.dbCtx.db
+        .prepare(
+          `UPDATE sentences
+           SET user_chunks_json = NULL,
+               active_chunk_source = 'ai',
+               updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .run(sentenceId);
+    } else {
+      const nextSource = source === 'user' && sentence.userChunks ? 'user' : 'ai';
+      this.dbCtx.db
+        .prepare(
+          `UPDATE sentences
+           SET active_chunk_source = ?,
+               updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .run(nextSource, sentenceId);
+    }
+
+    return this.getSentenceRecord(sentenceId)!;
+  }
+
+  async critiqueUserChunks(
+    sentenceId: string,
+    splitIndices?: number[]
+  ): Promise<ChunkCritiqueResponse> {
+    let sentence = this.getSentenceRecord(sentenceId);
+    if (!sentence) {
+      throw new Error('句子不存在');
+    }
+
+    // Save provided splits first if caller sent unsaved draft splits
+    if (splitIndices !== undefined) {
+      sentence = this.saveUserChunks(sentenceId, splitIndices);
+    }
+
+    const userChunks =
+      sentence.userChunks ?? [{ start: 0, end: Math.max(0, sentence.tokens.length - 1) }];
+
+    // Ensure AI reference chunks exist (auto-analyze if AI is configured; otherwise fallback locally)
+    const ai = this.settingsService.getAiRuntimeConfig();
+    if (!sentence.aiChunks && isAiReady(ai)) {
+      try {
+        const res = await this.analyzeSentenceOnDemand(sentenceId, 'light', false);
+        sentence = res.sentence;
+      } catch {
+        // Gracefully fall back to local reference chunks below
+      }
+    }
+
+    const fallback = buildLocalFallbackAnalysis({
+      id: sentence.id,
+      text: sentence.text,
+      tokens: sentence.tokens
+    });
+    const aiChunks = sentence.aiChunks ?? fallback.chunks;
+    const phrases = sentence.phrases ?? fallback.phrases;
+
+    const localEval = evaluateChunkSplits({
+      tokens: sentence.tokens,
+      userChunks,
+      aiChunks,
+      phrases
+    });
+
+    if (isAiReady(ai)) {
+      try {
+        const enhanced = await enhanceCritiqueWithAi({
+          sentenceText: sentence.text,
+          tokens: sentence.tokens,
+          userChunks,
+          aiChunks,
+          localEval,
+          baseUrl: ai.baseUrl,
+          apiKey: ai.apiKey,
+          model: ai.fastModel,
+          timeoutMs: ai.timeoutMs,
+          fetchImpl: this.fetchImpl
+        });
+
+        return {
+          sentence,
+          score: enhanced.score,
+          summary: enhanced.summary,
+          brokenPhrases: enhanced.brokenPhrases,
+          tips: enhanced.tips,
+          diffs: localEval.diffs,
+          comparison: localEval.comparison,
+          source: 'ai'
+        };
+      } catch {
+        // Fall through to deterministic local critique
+      }
+    }
+
+    return {
+      sentence,
+      score: localEval.score,
+      summary: localEval.summary,
+      brokenPhrases: localEval.brokenPhrases,
+      tips: localEval.tips,
+      diffs: localEval.diffs,
+      comparison: localEval.comparison,
+      source: 'local'
+    };
+  }
+}

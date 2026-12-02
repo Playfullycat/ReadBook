@@ -1,0 +1,27 @@
+{
+  "name": "readbook",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c cyan,green \"npm run dev -w @readbook/server\" \"npm run dev -w @readbook/web\"",
+    "dev:server": "npm run dev -w @readbook/server",
+    "dev:web": "npm run dev -w @readbook/web",
+    "build": "npm run build -w @readbook/shared && npm run build -w @readbook/server && npm run build -w @readbook/web",
+    "typecheck": "npm run typecheck -w @readbook/shared && npm run typecheck -w @readbook/server && npm run typecheck -w @readbook/web",
+    "test": "npm run test -w @readbook/server"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

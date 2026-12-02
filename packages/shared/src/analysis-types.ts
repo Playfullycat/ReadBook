@@ -1,0 +1,67 @@
+import type {
+  PreprocessMode,
+  SentenceChunk,
+  SentenceGrammar,
+  SentencePhrase
+} from './types.js';
+import type { SentenceRecord } from './book-types.js';
+
+export type PreprocessScope = 'all' | 'first_n' | 'chapters';
+
+export type PreprocessJobStatus =
+  | 'queued'
+  | 'running'
+  | 'paused'
+  | 'done'
+  | 'failed'
+  | 'cancelled';
+
+export interface PreprocessJobSummary {
+  id: string;
+  bookId: string;
+  bookTitle?: string;
+  targetChapters: number[];
+  mode: Exclude<PreprocessMode, 'none'>;
+  status: PreprocessJobStatus;
+  processedUnits: number;
+  totalUnits: number;
+  progressPct: number;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PreprocessSseEvent {
+  type: 'snapshot' | 'job_updated' | 'chapter_updated';
+  job?: PreprocessJobSummary;
+  jobs?: PreprocessJobSummary[];
+  bookId?: string;
+  chapterIndex?: number;
+  analysisStatus?: string;
+}
+
+export interface SentenceAnalysisResponse {
+  sentence: SentenceRecord;
+  cached: boolean;
+  source: 'sqlite_cache' | 'ai' | 'local_fallback';
+  latencyMs: number;
+}
+
+export interface PhraseLookupResponse {
+  sentenceId: string;
+  matchedType: 'phrase' | 'chunk' | 'word';
+  start: number;
+  end: number;
+  text: string;
+  lemma: string;
+  category: string;
+  meaning: string;
+  note?: string;
+  wordMeaning?: string;
+  chunk?: SentenceChunk | null;
+  phrase?: SentencePhrase | null;
+  sentenceTranslation?: string | null;
+  sentenceGrammar?: SentenceGrammar | null;
+  source: 'preprocessed' | 'phrase_cache' | 'ai_live' | 'local_fallback';
+  latencyMs: number;
+}

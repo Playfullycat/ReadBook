@@ -1,0 +1,29 @@
+services:
+  readbook:
+    # 本地直接构建（如需拉取 GitHub Actions 自动编译的预构建镜像，注释 build 并启用下方 image）
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # image: ghcr.io/playfullycat/readbook:latest
+    container_name: readbook
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8787}:8787"
+    volumes:
+      # 持久化 SQLite 数据库、原书文件/封面、自动加密密钥与本地回滚快照
+      - ./data:/app/data
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"
+      DATA_DIR: "/app/data"
+      TZ: "${TZ:-Asia/Shanghai}"
+      # 选填：固定加密主密钥（用于加密存储 AI API Key 与远程备份密钥；留空会自动生成在 /app/data/.app_secret）
+      APP_SECRET: "${APP_SECRET:-}"
+      # 选填：公网部署建议设置单用户访问密码（留空也可后续在网页「系统设置」内设置）
+      AUTH_PASSWORD: "${AUTH_PASSWORD:-}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

@@ -1,0 +1,177 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { serveStatic } from '@hono/node-server/serve-static';
+import type { ServerConfig } from './config.js';
+import type { DatabaseContext } from './db/index.js';
+import { SettingsService } from './services/settings.service.js';
+import { BookService } from './services/book.service.js';
+import { AnalysisService } from './services/analysis.service.js';
+import { PreprocessService } from './services/preprocess.service.js';
+import { VocabService } from './services/vocab.service.js';
+import { TrainingService } from './services/training.service.js';
+import { StudioService } from './services/studio.service.js';
+import { BackupService } from './services/backup.service.js';
+import { createAuthMiddleware } from './middleware/auth.middleware.js';
+import {
+  createRateLimitMiddleware,
+  securityHeadersMiddleware
+} from './middleware/security.middleware.js';
+import { createHealthRoutes } from './routes/health.routes.js';
+import { createAuthRoutes } from './routes/auth.routes.js';
+import { createSettingsRoutes } from './routes/settings.routes.js';
+import { createBooksRoutes } from './routes/books.routes.js';
+import { createPreprocessRoutes } from './routes/preprocess.routes.js';
+import { createAnalysisRoutes } from './routes/analysis.routes.js';
+import { createVocabRoutes } from './routes/vocab.routes.js';
+import { createTrainingRoutes } from './routes/training.routes.js';
+import { createStudioRoutes } from './routes/studio.routes.js';
+import { createBackupRoutes } from './routes/backup.routes.js';
+
+export interface AppDependencies {
+  config: ServerConfig;
+  dbCtx: DatabaseContext;
+  fetchImpl?: typeof fetch;
+  autoResumeJobs?: boolean;
+  startSchedulers?: boolean;
+}
+
+export interface CreatedApp {
+  app: Hono;
+  services: {
+    settingsService: SettingsService;
+    bookService: BookService;
+    analysisService: AnalysisService;
+    preprocessService: PreprocessService;
+    vocabService: VocabService;
+    trainingService: TrainingService;
+    studioService: StudioService;
+    backupService: BackupService;
+  };
+}
+
+export function createAppWithServices({
+  config,
+  dbCtx,
+  fetchImpl,
+  autoResumeJobs = false,
+  startSchedulers = false
+}: AppDependencies): CreatedApp {
+  const app = new Hono();
+  const settingsService = new SettingsService(dbCtx, config);
+  const bookService = new BookService(dbCtx, config);
+  const analysisService = new AnalysisService(dbCtx, settingsService, fetchImpl);
+  const preprocessService = new PreprocessService(
+    dbCtx,
+    settingsService,
+    analysisService,
+    fetchImpl
+  );
+  const vocabService = new VocabService(dbCtx);
+  const trainingService = new TrainingService(
+    dbCtx,
+    settingsService,
+    bookService,
+    analysisService,
+    vocabService,
+    fetchImpl
+  );
+  const studioService = new StudioService(
+    dbCtx,
+    settingsService,
+    bookService,
+    analysisService,
+    vocabService,
+    fetchImpl
+  );
+  const backupService = new BackupService(dbCtx, config, fetchImpl);
+
+  app.use('*', securityHeadersMiddleware());
+
+  app.use(
+    '/api/*',
+    cors({
+      origin: (origin) => origin || '*',
+      credentials: true
+    })
+  );
+
+  app.use(
+    '/api/auth/login',
+    createRateLimitMiddleware({
+      windowMs: 10 * 60 * 1000,
+      maxRequests: 20,
+      message: '登录尝试过于频繁，请 10 分钟后再试'
+    })
+  );
+
+  app.use('/api/*', createAuthMiddleware(config, settingsService));
+
+  app.route('/api/health', createHealthRoutes(dbCtx, config));
+  app.route('/api/auth', createAuthRoutes(config, settingsService));
+  app.route('/api/settings', createSettingsRoutes(config, settingsService, fetchImpl));
+  app.route('/api/books', createBooksRoutes(bookService, preprocessService));
+  app.route('/api/preprocess', createPreprocessRoutes(preprocessService));
+  app.route('/api/analysis', createAnalysisRoutes(analysisService));
+  app.route('/api/vocab', createVocabRoutes(vocabService));
+  app.route('/api/training', createTrainingRoutes(trainingService));
+  app.route('/api/studio', createStudioRoutes(studioService, settingsService));
+  app.route('/api/backups', createBackupRoutes(backupService));
+
+  app.all('/api/*', (c) => c.json({ error: 'API endpoint not found' }, 404));
+
+  // Production / Docker single-container static frontend hosting
+  if (fs.existsSync(config.webDistDir)) {
+    const relativeRoot = path.relative(process.cwd(), config.webDistDir) || '.';
+    app.use('/assets/*', async (c, next) => {
+      await next();
+      if (c.res.status === 200) {
+        c.header('Cache-Control', 'public, max-age=31536000, immutable');
+      }
+    });
+    app.use('/*', serveStatic({ root: relativeRoot }));
+    app.get('*', (c) => {
+      const indexHtmlPath = path.join(config.webDistDir, 'index.html');
+      if (fs.existsSync(indexHtmlPath)) {
+        c.header('Cache-Control', 'no-cache');
+        return c.html(fs.readFileSync(indexHtmlPath, 'utf8'));
+      }
+      return c.text('Frontend build not found', 404);
+    });
+  }
+
+  app.onError((err, c) => {
+    console.error('[ReadBook Server Error]', err);
+    return c.json({ error: err.message || 'Internal Server Error' }, 500);
+  });
+
+  if (autoResumeJobs) {
+    const resumed = preprocessService.resumeInterruptedJobs();
+    if (resumed > 0) {
+      console.log(`[ReadBook] Resumed ${resumed} interrupted preprocess job(s)`);
+    }
+  }
+
+  if (startSchedulers) {
+    backupService.reloadScheduler();
+  }
+
+  return {
+    app,
+    services: {
+      settingsService,
+      bookService,
+      analysisService,
+      preprocessService,
+      vocabService,
+      trainingService,
+      studioService,
+      backupService
+    }
+  };
+}
+
+export function createApp(deps: AppDependencies): Hono {
+  return createAppWithServices(deps).app;
+}
