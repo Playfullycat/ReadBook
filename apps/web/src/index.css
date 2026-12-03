@@ -1,7 +1,11 @@
 @import "tailwindcss";
 
+/* Tie Tailwind `dark:` variants to the in-app theme instead of the OS color scheme */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
 :root,
 [data-theme="sepia"] {
+  color-scheme: light;
   --bg-canvas: #faf7f0;
   --bg-surface: #fffdf8;
   --bg-subtle: #f2ece0;
@@ -13,12 +17,19 @@
   --accent-primary: #0f766e;
   --accent-primary-hover: #0d625c;
   --accent-soft: #e6f4f1;
+  --accent-contrast: #ffffff;
   --phrase-bg: rgba(217, 119, 6, 0.14);
   --phrase-border: #d97706;
   --chunk-delim: #0f766e;
+  --hover-overlay: rgba(0, 0, 0, 0.05);
+  --tone-danger: #dc2626;
+  --tone-warn: #b45309;
+  --tone-ok: #0f766e;
+  --tone-great: #059669;
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg-canvas: #f8f9fa;
   --bg-surface: #ffffff;
   --bg-subtle: #f1f3f5;
@@ -30,12 +41,19 @@
   --accent-primary: #0f766e;
   --accent-primary-hover: #115e59;
   --accent-soft: #e6f4f1;
+  --accent-contrast: #ffffff;
   --phrase-bg: rgba(217, 119, 6, 0.13);
   --phrase-border: #d97706;
   --chunk-delim: #0f766e;
+  --hover-overlay: rgba(0, 0, 0, 0.05);
+  --tone-danger: #dc2626;
+  --tone-warn: #b45309;
+  --tone-ok: #0f766e;
+  --tone-great: #059669;
 }
 
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg-canvas: #141311;
   --bg-surface: #1d1b18;
   --bg-subtle: #26231f;
@@ -47,9 +65,37 @@
   --accent-primary: #2dd4bf;
   --accent-primary-hover: #14b8a6;
   --accent-soft: rgba(45, 212, 191, 0.12);
+  --accent-contrast: #0b1c1a;
   --phrase-bg: rgba(251, 191, 36, 0.18);
   --phrase-border: #f59e0b;
   --chunk-delim: #2dd4bf;
+  --hover-overlay: rgba(255, 255, 255, 0.07);
+  --tone-danger: #f87171;
+  --tone-warn: #fbbf24;
+  --tone-ok: #2dd4bf;
+  --tone-great: #34d399;
+}
+
+/* Theme-aware replacements for utility classes that assume a light background */
+.hover\:bg-black\/5:hover,
+.hover\:bg-black\/10:hover {
+  background-color: var(--hover-overlay) !important;
+}
+
+input[type="range"],
+input[type="checkbox"],
+input[type="radio"],
+.accent-teal-700 {
+  accent-color: var(--accent-primary) !important;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+::selection {
+  background-color: color-mix(in srgb, var(--accent-primary) 28%, transparent);
 }
 
 * {
@@ -124,7 +170,7 @@ body {
   gap: 0.5rem;
   border-radius: 0.625rem;
   background-color: var(--accent-primary);
-  color: #ffffff;
+  color: var(--accent-contrast);
   font-weight: 600;
   font-size: 0.875rem;
   padding: 0.6rem 1.1rem;
@@ -133,16 +179,14 @@ body {
   transition: background-color 160ms ease, opacity 160ms ease;
 }
 
-[data-theme="dark"] .btn-primary {
-  color: #0b1c1a;
-}
-
 .btn-primary:hover:not(:disabled) {
   background-color: var(--accent-primary-hover);
 }
 
 .btn-primary:disabled {
-  opacity: 0.55;
+  background-color: var(--bg-subtle);
+  color: var(--text-muted);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
   cursor: not-allowed;
 }
 

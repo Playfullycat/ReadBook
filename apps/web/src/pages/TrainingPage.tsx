@@ -226,7 +226,7 @@ export function TrainingPage() {
                   backgroundColor: ov?.completedToday
                     ? 'var(--accent-soft)'
                     : 'rgba(217, 119, 6, 0.14)',
-                  color: ov?.completedToday ? 'var(--accent-primary)' : '#b45309'
+                  color: ov?.completedToday ? 'var(--accent-primary)' : 'var(--tone-warn)'
                 }}
               >
                 {ov?.completedToday ? (
@@ -384,7 +384,7 @@ export function TrainingPage() {
                   className="aspect-square rounded-lg flex flex-col items-center justify-center text-[10px] font-medium border transition-colors"
                   style={{
                     backgroundColor: cell.completed ? 'var(--accent-primary)' : 'var(--bg-canvas)',
-                    color: cell.completed ? '#ffffff' : 'var(--text-muted)',
+                    color: cell.completed ? 'var(--accent-contrast)' : 'var(--text-muted)',
                     borderColor: isToday ? 'var(--phrase-border)' : 'var(--border-subtle)',
                     borderWidth: isToday ? '2px' : '1px'
                   }}

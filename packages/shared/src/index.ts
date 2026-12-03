@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './tts-types.js';
 export * from './analysis-types.js';
 export * from './vocab-types.js';
 export * from './training-types.js';

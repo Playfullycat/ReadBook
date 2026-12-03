@@ -1023,7 +1023,7 @@ export function BackupsPage() {
                     style={{
                       backgroundColor:
                         rec.status === 'success' ? 'var(--accent-soft)' : 'rgba(239,68,68,0.12)',
-                      color: rec.status === 'success' ? 'var(--accent-primary)' : '#dc2626'
+                      color: rec.status === 'success' ? 'var(--accent-primary)' : 'var(--tone-danger)'
                     }}
                   >
                     {rec.target} · {rec.status === 'success' ? '成功' : '失败'}

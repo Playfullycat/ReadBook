@@ -1,3 +1,5 @@
+import type { TtsSettingsPublic } from './tts-types.js';
+
 export type ReaderTheme = 'light' | 'sepia' | 'dark';
 
 export type ChunkDelimiterStyle = 'slash' | 'pipe' | 'gap' | 'card';
@@ -99,6 +101,7 @@ export interface BackupSettingsPublic {
 
 export interface AppSettingsPublic {
   ai: AiSettingsPublic;
+  tts: TtsSettingsPublic;
   reader: ReaderSettings;
   vocabProfile: VocabProfile;
   backup: BackupSettingsPublic;

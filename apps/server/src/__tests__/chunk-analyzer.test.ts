@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   alignChunksToTokens,
   alignPhrasesToTokens,
+  analyzeSentencesBatchWithAi,
   buildLocalFallbackAnalysis,
   extractJsonObject
 } from '../lib/chunk-analyzer.js';
@@ -96,5 +97,99 @@ describe('AI Chunk & Phrase Analyzer Alignment', () => {
     const mg = local.find((p) => p.lemma === 'meeting group')!;
     const enclosing = fallback.chunks.find((c) => mg.start >= c.start && mg.end <= c.end);
     expect(enclosing).toBeDefined();
+  });
+
+  it('parses compact tuple JSON schema and automatically bisects batches when a multi-sentence call times out', async () => {
+    const s1Text = 'The meeting group decided to move forward.';
+    const s2Text = 'In light of the deadline, they stayed focused.';
+    const batchSizesSeen: number[] = [];
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const userMsg = body.messages?.find((m) => m.role === 'user')?.content || '';
+      const arr = JSON.parse(userMsg.slice(userMsg.indexOf('['))) as Array<{
+        id: string;
+        text: string;
+      }>;
+      batchSizesSeen.push(arr.length);
+
+      // Simulate timeout on the 2-sentence batch to trigger automatic bisect into 1 + 1
+      if (arr.length > 1) {
+        const abortErr = new Error('The operation was aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      const item = arr[0];
+      const compactPayload =
+        item.text === s1Text
+          ? {
+              s: [
+                {
+                  id: item.id,
+                  c: [
+                    ['The meeting group', '这个会议小组', '主语'],
+                    ['decided to move forward.', '决定继续推进', '谓语']
+                  ],
+                  p: [
+                    ['meeting group', '会议小组', '复合名词'],
+                    ['move forward', '向前推进', '动词短语']
+                  ],
+                  t: '这个会议小组决定继续推进。',
+                  g: { sk: 'The meeting group decided to move forward.', pts: ['decide to do 结构'] }
+                }
+              ]
+            }
+          : {
+              s: [
+                {
+                  id: item.id,
+                  c: [
+                    ['In light of the deadline,', '鉴于截止日期', '状语'],
+                    ['they stayed focused.', '他们保持专注', '主句']
+                  ],
+                  p: [['in light of', '鉴于；考虑到', '介词短语']],
+                  t: '鉴于截止日期临近，他们保持专注。',
+                  g: { sk: 'they stayed focused', pts: ['in light of 引导原因状语'] }
+                }
+              ]
+            };
+
+      return new Response(
+        JSON.stringify({
+          model: 'mock-fast',
+          choices: [{ message: { content: JSON.stringify(compactPayload) } }]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const resultMap = await analyzeSentencesBatchWithAi({
+      sentences: [
+        { id: 'uuid-1', text: s1Text, tokens: tokenizeSentence(s1Text) },
+        { id: 'uuid-2', text: s2Text, tokens: tokenizeSentence(s2Text) }
+      ],
+      mode: 'deep',
+      baseUrl: 'https://api.mock.local/v1',
+      apiKey: 'sk-test',
+      model: 'mock-fast',
+      timeoutMs: 15000,
+      fetchImpl: mockFetch
+    });
+
+    expect(batchSizesSeen).toEqual([2, 1, 1]);
+    expect(resultMap.size).toBe(2);
+    const r1 = resultMap.get('uuid-1')!;
+    expect(r1.chunks.length).toBe(2);
+    expect(r1.chunks[0].gloss).toBe('这个会议小组');
+    expect(r1.chunks[0].role).toBe('主语');
+    expect(r1.phrases.some((p) => p.text.toLowerCase() === 'meeting group')).toBe(true);
+    expect(r1.translation).toBe('这个会议小组决定继续推进。');
+    expect(r1.grammar?.skeleton).toContain('meeting group');
+
+    const r2 = resultMap.get('uuid-2')!;
+    expect(r2.phrases.some((p) => p.text.toLowerCase() === 'in light of')).toBe(true);
   });
 });

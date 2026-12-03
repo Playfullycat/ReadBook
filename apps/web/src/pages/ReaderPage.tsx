@@ -3,11 +3,15 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   DEFAULT_READER_SETTINGS,
+  DEFAULT_TTS_SETTINGS,
+  TTS_ACCENT_OPTIONS,
+  TTS_VOICE_CATALOG,
   needsSpaceBetweenTokens,
   type ReaderSettings,
   type ReaderTheme,
   type SentenceChunk,
   type SentenceRecord,
+  type TtsSettingsPublic,
   type WorkoutPlan
 } from '@readbook/shared';
 import {
@@ -27,9 +31,23 @@ import {
   BookOpenText,
   Sparkles,
   Flame,
-  Wand2
+  Wand2,
+  Volume2,
+  Square,
+  Headphones,
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward
 } from 'lucide-react';
 import { api } from '../lib/api';
+import {
+  describeTtsProvider,
+  describeTtsVoice,
+  ttsPlayer,
+  ttsSettingsToUpdatePayload,
+  useTtsPlayer
+} from '../lib/tts';
 import { usePreprocessEvents } from '../hooks/usePreprocessEvents';
 import { useThemeStore } from '../store/theme';
 import { PhrasePopover, type ActiveLookupTarget } from '../components/PhrasePopover';
@@ -85,6 +103,8 @@ export function ReaderPage() {
   const [typoOpen, setTypoOpen] = useState(false);
   const [ppMenuOpen, setPpMenuOpen] = useState(false);
   const [reader, setReader] = useState<ReaderSettings>(DEFAULT_READER_SETTINGS);
+  const [ttsDraft, setTtsDraft] = useState<TtsSettingsPublic>(DEFAULT_TTS_SETTINGS);
+  const tts = useTtsPlayer();
 
   // Stage 4 interactive reading states
   const [lookupTarget, setLookupTarget] = useState<ActiveLookupTarget | null>(null);
@@ -113,6 +133,7 @@ export function ReaderPage() {
   const lastSavedRef = useRef<{ key: string; para: number } | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const readerSaveTimerRef = useRef<number | null>(null);
+  const ttsSaveTimerRef = useRef<number | null>(null);
 
   const settingsQuery = useQuery({
     queryKey: ['settings'],
@@ -140,6 +161,13 @@ export function ReaderPage() {
     mutationFn: api.updateReaderSettings,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['settings'] });
+    }
+  });
+
+  const saveTtsMutation = useMutation({
+    mutationFn: api.updateTtsSettings,
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['settings'], updated);
     }
   });
 
@@ -202,7 +230,30 @@ export function ReaderPage() {
       setReader(settingsQuery.data.reader);
       setTheme(settingsQuery.data.reader.theme);
     }
+    if (settingsQuery.data?.tts) {
+      setTtsDraft(settingsQuery.data.tts);
+    }
   }, [settingsQuery.data, setTheme]);
+
+  const ttsDraftRef = useRef<TtsSettingsPublic>(ttsDraft);
+  ttsDraftRef.current = ttsDraft;
+
+  const updateTtsPref = useCallback(
+    (patch: Partial<TtsSettingsPublic>) => {
+      const next = { ...ttsDraftRef.current, ...patch };
+      ttsDraftRef.current = next;
+      setTtsDraft(next);
+      // Apply new speed / voice to the remaining sentences of an active read-aloud session
+      ttsPlayer.updateQueueSettings(next);
+      if (ttsSaveTimerRef.current) {
+        window.clearTimeout(ttsSaveTimerRef.current);
+      }
+      ttsSaveTimerRef.current = window.setTimeout(() => {
+        saveTtsMutation.mutate(ttsSettingsToUpdatePayload(next));
+      }, 500);
+    },
+    [saveTtsMutation]
+  );
 
   const visualMode: ReadingVisualMode = !reader.showChunkDelimiters
     ? 'plain'
@@ -210,24 +261,39 @@ export function ReaderPage() {
       ? 'gloss'
       : 'chunks';
 
+  const readerRef = useRef<ReaderSettings>(reader);
+  readerRef.current = reader;
+
   const updateReaderPref = useCallback(
     (patch: Partial<ReaderSettings>) => {
-      setReader((prev) => {
-        const next = { ...prev, ...patch };
-        if (patch.theme) {
-          setTheme(patch.theme);
-        }
-        if (readerSaveTimerRef.current) {
-          window.clearTimeout(readerSaveTimerRef.current);
-        }
-        readerSaveTimerRef.current = window.setTimeout(() => {
-          saveReaderMutation.mutate(next);
-        }, 450);
-        return next;
-      });
+      // Side effects (theme store, debounced save) must not run inside a state updater
+      const next = { ...readerRef.current, ...patch };
+      readerRef.current = next;
+      setReader(next);
+      if (patch.theme) {
+        setTheme(patch.theme);
+      }
+      if (readerSaveTimerRef.current) {
+        window.clearTimeout(readerSaveTimerRef.current);
+      }
+      readerSaveTimerRef.current = window.setTimeout(() => {
+        saveReaderMutation.mutate(next);
+      }, 450);
     },
     [saveReaderMutation, setTheme]
   );
+
+  // Escape closes any open reader popover / menu
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      setTypoOpen(false);
+      setPpMenuOpen(false);
+      setCustomSelHint(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const setVisualMode = (mode: ReadingVisualMode) => {
     if (mode === 'plain') {
@@ -280,7 +346,8 @@ export function ReaderPage() {
     setWarmupError(null);
     setRestoredNotice(null);
     paragraphRefs.current.clear();
-  }, [bookId, chapterIndex]);
+    tts.stop();
+  }, [bookId, chapterIndex, tts.stop]);
 
   useEffect(() => {
     const data = chapterQuery.data;
@@ -339,8 +406,10 @@ export function ReaderPage() {
     return () => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       if (readerSaveTimerRef.current) window.clearTimeout(readerSaveTimerRef.current);
+      if (ttsSaveTimerRef.current) window.clearTimeout(ttsSaveTimerRef.current);
+      tts.stop();
     };
-  }, []);
+  }, [tts.stop]);
 
   const refreshChapter = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ['chapter', bookId, chapterIndex] });
@@ -372,16 +441,62 @@ export function ReaderPage() {
   }, [jobsQuery.data, bookId, chapterIndex]);
 
   const speakText = useCallback(
-    (text: string) => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(text);
-      utter.lang = 'en-US';
-      utter.rate = reader.speechRate || 0.95;
-      window.speechSynthesis.speak(utter);
+    (text: string, id?: string) => {
+      tts.speak(text, {
+        id: id ?? text,
+        toggle: true,
+        settingsOverride: ttsDraftRef.current
+      });
     },
-    [reader.speechRate]
+    [tts.speak]
   );
+
+  // Continuous chapter read-aloud (sentence-by-sentence with highlight)
+  const chapterSentences = useMemo(() => {
+    const list: Array<{ id: string; text: string; paragraphIndex: number }> = [];
+    for (const para of chapterQuery.data?.paragraphs ?? []) {
+      for (const s of para.sentences) {
+        list.push({ id: s.id, text: s.text, paragraphIndex: para.paragraphIndex });
+      }
+    }
+    return list;
+  }, [chapterQuery.data]);
+
+  const isReadingAloud = tts.state.queue !== null;
+  const readingSentenceId =
+    tts.state.status !== 'idle' && tts.state.activeId?.startsWith('sent:')
+      ? tts.state.activeId.slice(5)
+      : null;
+
+  const startReadAloud = useCallback(
+    (fromSentenceId?: string) => {
+      if (chapterSentences.length === 0) return;
+      let startIndex = fromSentenceId
+        ? chapterSentences.findIndex((s) => s.id === fromSentenceId)
+        : chapterSentences.findIndex((s) => s.paragraphIndex >= currentParagraph);
+      if (startIndex < 0) startIndex = 0;
+      tts.playQueue(
+        chapterSentences.map((s) => ({ id: `sent:${s.id}`, text: s.text })),
+        {
+          label: chapterQuery.data?.chapter.title || '本章',
+          startIndex,
+          settings: ttsDraftRef.current
+        }
+      );
+    },
+    [chapterSentences, currentParagraph, chapterQuery.data, tts.playQueue]
+  );
+
+  // Keep the sentence being read in view
+  useEffect(() => {
+    if (!isReadingAloud || !readingSentenceId) return;
+    const el = document.querySelector<HTMLElement>(`[data-sent-wrap="${readingSentenceId}"]`);
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.top < 90 || rect.bottom > window.innerHeight - 150) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [isReadingAloud, readingSentenceId]);
 
   // Detect custom multi-word drag selection inside a sentence
   const handleArticleMouseUp = useCallback(() => {
@@ -448,6 +563,8 @@ export function ReaderPage() {
     tokenIdx: number
   ) => {
     e.stopPropagation();
+    setTypoOpen(false);
+    setPpMenuOpen(false);
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed && sel.toString().trim().length > 1) {
       return;
@@ -547,9 +664,34 @@ export function ReaderPage() {
       const spaceBefore = i > start && needsSpaceBetweenTokens(sentence.tokens[i - 1], token);
       const isPunct = /^[\p{P}\p{S}]+$/u.test(token);
 
+      // Render multi-word phrases as one continuous highlight: the gap between two
+      // words of the same phrase shares the phrase background + underline.
+      const joinsPrev = Boolean(phrase && i > phrase.start && i > start);
+      const joinsNext = Boolean(phrase && i < phrase.end && i < end);
+      const tokenBg = isActiveLookup
+        ? 'var(--accent-soft)'
+        : isPhraseHovered
+          ? 'rgba(217, 119, 6, 0.26)'
+          : phrase
+            ? 'var(--phrase-bg)'
+            : undefined;
+      const radius = phrase
+        ? `${joinsPrev ? 0 : 4}px ${joinsNext ? 0 : 4}px ${joinsNext ? 0 : 4}px ${joinsPrev ? 0 : 4}px`
+        : '4px';
+
       nodes.push(
         <span key={i}>
-          {spaceBefore ? ' ' : ''}
+          {spaceBefore &&
+            (joinsPrev ? (
+              <span
+                className="border-b"
+                style={{ backgroundColor: tokenBg, borderColor: 'var(--phrase-border)' }}
+              >
+                {' '}
+              </span>
+            ) : (
+              ' '
+            ))}
           <span
             data-sentence-id={sentence.id}
             data-token-idx={i}
@@ -560,18 +702,15 @@ export function ReaderPage() {
             onMouseLeave={() => {
               if (phraseKey) setHoveredPhraseKey(null);
             }}
-            className={`transition-colors duration-100 rounded-[4px] ${
+            className={`transition-colors duration-100 ${
               isPunct ? '' : 'cursor-pointer hover:bg-teal-700/12'
-            } ${phrase ? 'border-b px-0.5' : ''}`}
+            } ${phrase ? 'border-b' : ''} ${phrase && !joinsPrev ? 'pl-0.5' : ''} ${
+              phrase && !joinsNext ? 'pr-0.5' : ''
+            }`}
             style={{
-              backgroundColor: isActiveLookup
-                ? 'var(--accent-soft)'
-                : isPhraseHovered
-                  ? 'rgba(217, 119, 6, 0.26)'
-                  : phrase
-                    ? 'var(--phrase-bg)'
-                    : undefined,
-              borderColor: phrase ? 'var(--phrase-border)' : undefined
+              backgroundColor: tokenBg,
+              borderColor: phrase ? 'var(--phrase-border)' : undefined,
+              borderRadius: radius
             }}
           >
             {token}
@@ -675,7 +814,7 @@ export function ReaderPage() {
               type="button"
               disabled={loadWarmupMutation.isPending}
               onClick={() => loadWarmupMutation.mutate(warmupDuration)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
               style={{
                 borderColor: 'var(--border-subtle)',
                 backgroundColor: 'var(--bg-surface)',
@@ -691,6 +830,26 @@ export function ReaderPage() {
               <span className="hidden lg:inline">读前热身</span>
             </button>
 
+            {/* Continuous Read-Aloud Toggle */}
+            <button
+              type="button"
+              onClick={() => (isReadingAloud ? tts.stop() : startReadAloud())}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+              style={{
+                borderColor: isReadingAloud ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                backgroundColor: isReadingAloud ? 'var(--accent-primary)' : 'var(--bg-surface)',
+                color: isReadingAloud ? 'var(--accent-contrast)' : 'var(--text-primary)'
+              }}
+              title={isReadingAloud ? '停止朗读' : '从当前位置开始连续朗读本章'}
+            >
+              {isReadingAloud ? (
+                <Square className="w-3 h-3 fill-current" />
+              ) : (
+                <Headphones className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">{isReadingAloud ? '停止朗读' : '朗读'}</span>
+            </button>
+
             {/* Manual Chunking Mode Toggle */}
             <button
               type="button"
@@ -703,11 +862,11 @@ export function ReaderPage() {
                   return next;
                 });
               }}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
               style={{
                 borderColor: chunkEditMode ? 'var(--accent-primary)' : 'var(--border-subtle)',
                 backgroundColor: chunkEditMode ? 'var(--accent-primary)' : 'var(--bg-surface)',
-                color: chunkEditMode ? '#ffffff' : 'var(--text-primary)'
+                color: chunkEditMode ? 'var(--accent-contrast)' : 'var(--text-primary)'
               }}
               title="开启手动划分意群模式：点击任意句子即可自由添加/取消分隔符"
             >
@@ -959,20 +1118,107 @@ export function ReaderPage() {
                     />
                   </div>
 
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-xs text-secondary">
-                      <span>朗读语速</span>
-                      <span>{reader.speechRate.toFixed(2)}x</span>
+                  <div
+                    className="pt-3 border-t space-y-2.5"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold flex items-center gap-1.5">
+                        <Volume2 className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                        <span>朗读</span>
+                      </span>
+                      <span className="text-[10px] text-muted truncate max-w-[150px]" title={describeTtsVoice(ttsDraft)}>
+                        {describeTtsProvider(ttsDraft)} · {describeTtsVoice(ttsDraft)}
+                      </span>
                     </div>
-                    <input
-                      type="range"
-                      min={0.65}
-                      max={1.4}
-                      step={0.05}
-                      value={reader.speechRate}
-                      onChange={(e) => updateReaderPref({ speechRate: Number(e.target.value) })}
-                      className="w-full accent-teal-700 cursor-pointer"
-                    />
+
+                    {ttsDraft.provider === 'browser' && (
+                      <div className="grid grid-cols-3 gap-1">
+                        {TTS_ACCENT_OPTIONS.slice(0, 3).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => updateTtsPref({ accent: opt.id, browserVoiceName: '' })}
+                            className="py-1 rounded-lg text-[11px] font-medium border cursor-pointer"
+                            style={{
+                              borderColor:
+                                ttsDraft.accent === opt.id ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                              backgroundColor:
+                                ttsDraft.accent === opt.id ? 'var(--accent-soft)' : 'var(--bg-canvas)'
+                            }}
+                          >
+                            {opt.shortLabel}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {ttsDraft.provider === 'openai_compatible' &&
+                      (() => {
+                        const group = TTS_VOICE_CATALOG.find((v) => v.id === ttsDraft.voice)?.group ?? 'openai';
+                        return (
+                          <div className="grid grid-cols-2 gap-1">
+                            {TTS_VOICE_CATALOG.filter((v) => v.group === group)
+                              .slice(0, 4)
+                              .map((v) => (
+                                <button
+                                  key={v.id}
+                                  type="button"
+                                  onClick={() => updateTtsPref({ voice: v.id })}
+                                  className="py-1 px-1.5 rounded-lg text-[11px] font-medium border cursor-pointer truncate"
+                                  style={{
+                                    borderColor:
+                                      ttsDraft.voice === v.id ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                                    backgroundColor:
+                                      ttsDraft.voice === v.id ? 'var(--accent-soft)' : 'var(--bg-canvas)'
+                                  }}
+                                  title={v.style}
+                                >
+                                  {v.label}
+                                </button>
+                              ))}
+                          </div>
+                        );
+                      })()}
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-xs text-secondary">
+                        <span>语速</span>
+                        <span>{ttsDraft.speed.toFixed(2)}x</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={1.8}
+                        step={0.05}
+                        value={ttsDraft.speed}
+                        onChange={(e) => updateTtsPref({ speed: Number(e.target.value) })}
+                        className="w-full accent-teal-700 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTypoOpen(false);
+                          if (isReadingAloud) tts.stop();
+                          else startReadAloud();
+                        }}
+                        className="btn-primary py-1 px-2.5 text-[11px]"
+                      >
+                        {isReadingAloud ? <Square className="w-3 h-3 fill-current" /> : <Headphones className="w-3 h-3" />}
+                        <span>{isReadingAloud ? '停止朗读' : '朗读本章'}</span>
+                      </button>
+                      <Link
+                        to="/settings"
+                        onClick={() => setTypoOpen(false)}
+                        className="text-[11px] font-medium no-underline hover:underline"
+                        style={{ color: 'var(--accent-primary)' }}
+                      >
+                        换引擎 / 音色 →
+                      </Link>
+                    </div>
                   </div>
                 </div>
               )}
@@ -1190,15 +1436,25 @@ export function ReaderPage() {
 
                 const hasChunks = Boolean(activeChunks && activeChunks.length > 0);
                 const showChunks = hasChunks && visualMode !== 'plain';
+                const isBeingRead = readingSentenceId === sent.id;
 
                 return (
                   <span
                     key={sent.id}
-                    className={`group/sent inline ${
+                    data-sent-wrap={sent.id}
+                    className={`group/sent inline transition-colors duration-200 ${
                       chunkEditMode
                         ? 'rounded-lg px-1 py-0.5 hover:bg-teal-700/10 cursor-pointer'
                         : ''
-                    }`}
+                    } ${isBeingRead ? 'rounded-md' : ''}`}
+                    style={
+                      isBeingRead
+                        ? {
+                            backgroundColor: 'var(--accent-soft)',
+                            boxShadow: '0 0 0 3px var(--accent-soft)'
+                          }
+                        : undefined
+                    }
                     onClick={
                       chunkEditMode
                         ? (e) => {
@@ -1265,20 +1521,62 @@ export function ReaderPage() {
                       <span>{renderTokensSpan(sent, 0, sent.tokens.length - 1)}</span>
                     )}
 
-                    {/* Subtle inline Sentence Analysis button on hover */}
+                    {/* Subtle inline Sentence Speak & Analysis buttons on hover */}
                     {!chunkEditMode && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setLookupTarget(null);
-                          setDrawerSentenceId(sent.id);
-                        }}
-                        title="查看整句翻译、意群顺译与语法主干"
-                        className="inline-flex items-center justify-center align-middle ml-1 px-1 py-0.5 rounded text-muted opacity-25 group-hover/sent:opacity-100 hover:text-primary hover:bg-black/5 cursor-pointer transition-opacity font-sans text-[11px]"
-                      >
-                        <BookOpenText className="w-3.5 h-3.5" />
-                      </button>
+                      <span className="inline-flex items-center align-middle ml-1 gap-0.5 font-sans">
+                        {(() => {
+                          const sentSpeakId = `sent:${sent.id}`;
+                          const isThisLoading =
+                            !isReadingAloud && tts.state.status === 'loading' && tts.state.activeId === sentSpeakId;
+                          const isThisPlaying =
+                            !isReadingAloud && tts.state.status === 'playing' && tts.state.activeId === sentSpeakId;
+                          const isActive = isThisLoading || isThisPlaying;
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (isReadingAloud) startReadAloud(sent.id);
+                                else speakText(sent.text, sentSpeakId);
+                              }}
+                              title={isReadingAloud ? '从这句继续朗读' : isActive ? '停止朗读本句' : '朗读本句'}
+                              className={`inline-flex items-center justify-center px-1 py-0.5 rounded cursor-pointer transition-opacity text-[11px] ${
+                                isActive
+                                  ? 'opacity-100'
+                                  : 'text-muted opacity-50 group-hover/sent:opacity-100 hover:text-primary hover:bg-black/5'
+                              }`}
+                              style={
+                                isActive
+                                  ? {
+                                      backgroundColor: 'var(--accent-soft)',
+                                      color: 'var(--accent-primary)'
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {isThisLoading ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : isThisPlaying ? (
+                                <Square className="w-3 h-3 fill-current" />
+                              ) : (
+                                <Volume2 className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          );
+                        })()}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setLookupTarget(null);
+                            setDrawerSentenceId(sent.id);
+                          }}
+                          title="查看整句翻译、意群顺译与语法主干"
+                          className="inline-flex items-center justify-center px-1 py-0.5 rounded text-muted opacity-50 group-hover/sent:opacity-100 hover:text-primary hover:bg-black/5 cursor-pointer transition-opacity text-[11px]"
+                        >
+                          <BookOpenText className="w-3.5 h-3.5" />
+                        </button>
+                      </span>
                     )}
 
                     {sent.activeChunkSource === 'user' && (
@@ -1500,6 +1798,177 @@ export function ReaderPage() {
             refreshChapter();
           }}
         />
+      )}
+
+      {/* Read-aloud Mini Player */}
+      {isReadingAloud && tts.state.queue && (
+        <div
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(560px,calc(100vw-24px))] surface-card rounded-2xl shadow-2xl border px-3 py-2.5"
+          style={{ borderColor: 'var(--accent-primary)' }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => tts.prev()}
+              disabled={tts.state.queue.index === 0}
+              title="上一句"
+              className="p-1.5 rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer disabled:opacity-30 disabled:cursor-default"
+            >
+              <SkipBack className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => tts.togglePause()}
+              title={tts.state.status === 'paused' ? '继续' : '暂停'}
+              className="w-9 h-9 rounded-full flex items-center justify-center cursor-pointer shrink-0"
+              style={{ backgroundColor: 'var(--accent-primary)', color: 'var(--accent-contrast)' }}
+            >
+              {tts.state.status === 'loading' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : tts.state.status === 'paused' ? (
+                <Play className="w-4 h-4 fill-current ml-0.5" />
+              ) : (
+                <Pause className="w-4 h-4 fill-current" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => tts.next()}
+              title="下一句"
+              className="p-1.5 rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer"
+            >
+              <SkipForward className="w-4 h-4" />
+            </button>
+
+            <div className="min-w-0 flex-1 px-1">
+              <div className="flex items-center justify-between gap-2 text-[10px] text-muted">
+                <span className="truncate">
+                  {tts.state.queue.label} · 第 {tts.state.queue.index + 1}/{tts.state.queue.total} 句
+                </span>
+                <span className="shrink-0">
+                  {tts.state.providerUsed === 'browser' && ttsDraft.provider !== 'browser'
+                    ? '浏览器语音（回退）'
+                    : describeTtsVoice(ttsDraft)}
+                </span>
+              </div>
+              <div
+                className="h-1 rounded-full mt-1 overflow-hidden"
+                style={{ backgroundColor: 'var(--bg-subtle)' }}
+              >
+                <div
+                  className="h-full rounded-full transition-all duration-300"
+                  style={{
+                    width: `${((tts.state.queue.index + 1) / tts.state.queue.total) * 100}%`,
+                    backgroundColor: 'var(--accent-primary)'
+                  }}
+                />
+              </div>
+            </div>
+
+            <select
+              aria-label="朗读语速"
+              value={[0.75, 0.9, 1, 1.1, 1.25, 1.5].includes(Number(ttsDraft.speed.toFixed(2))) ? Number(ttsDraft.speed.toFixed(2)) : ''}
+              onChange={(e) => updateTtsPref({ speed: Number(e.target.value) })}
+              className="text-[11px] rounded-lg border px-1.5 py-1 cursor-pointer shrink-0"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                backgroundColor: 'var(--bg-canvas)',
+                color: 'var(--text-primary)'
+              }}
+              title="语速（从下一句生效）"
+            >
+              {![0.75, 0.9, 1, 1.1, 1.25, 1.5].includes(Number(ttsDraft.speed.toFixed(2))) && (
+                <option value="">{ttsDraft.speed.toFixed(2)}x</option>
+              )}
+              {[0.75, 0.9, 1, 1.1, 1.25, 1.5].map((sp) => (
+                <option key={sp} value={sp}>
+                  {sp}x
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => tts.stop()}
+              title="停止朗读"
+              className="p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {(tts.state.error || tts.state.notice) && (
+            <div
+              className={`mt-1.5 text-[11px] truncate ${
+                tts.state.error ? 'text-red-600' : 'text-[color:var(--tone-warn)]'
+              }`}
+              title={tts.state.error || tts.state.notice || ''}
+            >
+              {tts.state.error || tts.state.notice}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Single-utterance status / notices (when not in continuous mode) */}
+      {!isReadingAloud && (tts.state.status !== 'idle' || tts.state.notice || tts.state.error) && (
+        <div
+          className="fixed bottom-5 right-5 z-40 max-w-xs surface-card rounded-2xl px-3.5 py-2.5 shadow-xl border flex items-center gap-2.5 text-xs"
+          style={{
+            borderColor: tts.state.error ? 'var(--tone-danger)' : 'var(--accent-primary)'
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {tts.state.status === 'loading' ? (
+            <Loader2
+              className="w-4 h-4 animate-spin shrink-0"
+              style={{ color: 'var(--accent-primary)' }}
+            />
+          ) : tts.state.error ? (
+            <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+          ) : (
+            <Volume2
+              className="w-4 h-4 shrink-0"
+              style={{ color: 'var(--accent-primary)' }}
+            />
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="truncate font-medium text-primary" title={tts.state.error || undefined}>
+              {tts.state.error
+                ? tts.state.error
+                : tts.state.status === 'loading'
+                  ? '正在合成语音...'
+                  : tts.state.status === 'idle'
+                    ? tts.state.notice
+                    : tts.state.activeText || '正在朗读'}
+            </div>
+            {tts.state.notice && tts.state.status !== 'idle' && (
+              <div className="text-[10px] text-[color:var(--tone-warn)] truncate">
+                {tts.state.notice}
+              </div>
+            )}
+          </div>
+          {tts.state.status !== 'idle' ? (
+            <button
+              type="button"
+              onClick={() => tts.stop()}
+              title="停止朗读"
+              className="p-1.5 rounded-lg hover:bg-black/5 text-secondary hover:text-primary cursor-pointer shrink-0"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => ttsPlayer.dismissMessage()}
+              title="关闭"
+              className="p-1.5 rounded-lg hover:bg-black/5 text-muted hover:text-primary cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       )}
 
       {/* TOC Drawer */}

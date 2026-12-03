@@ -86,6 +86,18 @@ export async function createChatCompletion(
       } catch {
         // Keep rawText slice
       }
+      // Some OpenAI-compatible relays/models reject response_format: json_object
+      if (
+        options.responseFormatJson &&
+        (response.status === 400 || response.status === 422) &&
+        /response_format|json_object/i.test(detail)
+      ) {
+        clearTimeout(timer);
+        return createChatCompletion({
+          ...options,
+          responseFormatJson: false
+        });
+      }
       throw new Error(`HTTP ${response.status}: ${detail}`);
     }
 

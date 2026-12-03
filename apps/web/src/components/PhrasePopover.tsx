@@ -19,6 +19,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useTtsState } from '../lib/tts';
 
 export interface ActiveLookupTarget {
   sentence: SentenceRecord;
@@ -53,6 +54,7 @@ export function PhrasePopover({
   onSentenceUpdated
 }: PhrasePopoverProps) {
   const queryClient = useQueryClient();
+  const ttsState = useTtsState();
   const { sentence, tokenIndex, spanStart, spanEnd, anchorRect } = target;
   const hasCustomSpan = spanStart !== undefined && spanEnd !== undefined && spanEnd > spanStart;
 
@@ -257,7 +259,12 @@ export function PhrasePopover({
             title="朗读词组/单词"
             className="p-1.5 rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer"
           >
-            <Volume2 className="w-4 h-4" />
+            {ttsState.status === 'loading' &&
+            ttsState.activeText === (data ? data.text : selectedSpanText) ? (
+              <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent-primary)' }} />
+            ) : (
+              <Volume2 className="w-4 h-4" />
+            )}
           </button>
           <button
             type="button"

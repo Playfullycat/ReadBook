@@ -199,8 +199,8 @@ export function VocabAssessmentModal({
                 onClick={() => handleAnswer('fuzzy')}
                 className="rounded-xl py-3 border text-xs font-semibold cursor-pointer hover:bg-amber-500/10 transition-colors"
                 style={{
-                  borderColor: '#d97706',
-                  color: '#b45309',
+                  borderColor: 'var(--phrase-border)',
+                  color: 'var(--tone-warn)',
                   backgroundColor: 'var(--bg-canvas)'
                 }}
               >

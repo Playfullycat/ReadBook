@@ -24,6 +24,7 @@ import {
   SkipForward
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useTtsPlayer } from '../lib/tts';
 
 type StageKey = 'phrases' | 'slash' | 'pacer' | 'summary';
 
@@ -135,13 +136,13 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
     }
   });
 
-  const speak = (text: string, rate = 0.98) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = 'en-US';
-    utter.rate = rate;
-    window.speechSynthesis.speak(utter);
+  const tts = useTtsPlayer();
+
+  const speak = (text: string, rate?: number) => {
+    tts.speak(text, {
+      speedOverride: rate,
+      toggle: rate === undefined
+    });
   };
 
   // Chunk Pacer timer engine
@@ -156,7 +157,10 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
 
     const activeChunk = chunks[pacerIdx];
     if (speakPacer) {
-      speak(activeChunk.text, Math.min(1.4, Math.max(0.8, wpm / 190)));
+      tts.speak(activeChunk.text, {
+        speedOverride: Math.min(1.5, Math.max(0.8, wpm / 190)),
+        toggle: false
+      });
     }
 
     const baseMs = (activeChunk.wordCount / wpm) * 60_000;
@@ -172,16 +176,14 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
     }, delayMs);
 
     return () => window.clearTimeout(timer);
-  }, [stage, pacerRunning, pacerIdx, wpm, plan.pacer.chunks, speakPacer]);
+  }, [stage, pacerRunning, pacerIdx, wpm, plan.pacer.chunks, speakPacer, tts.speak]);
 
-  // Cleanup speech synthesis on unmount
+  // Cleanup TTS playback on unmount
   useEffect(() => {
     return () => {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      tts.stop();
     };
-  }, []);
+  }, [tts.stop]);
 
   const avgSlashAccuracy = useMemo(() => {
     if (slashScores.length === 0) return 0;
@@ -296,7 +298,7 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                   className="px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer transition-colors"
                   style={
                     active
-                      ? { backgroundColor: 'var(--accent-primary)', color: '#ffffff' }
+                      ? { backgroundColor: 'var(--accent-primary)', color: 'var(--accent-contrast)' }
                       : { backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }
                   }
                 >
@@ -429,10 +431,10 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                     <div className="grid grid-cols-4 gap-2">
                       {(
                         [
-                          { q: 1, label: '忘记', sub: '稍后重来', tone: '#dc2626' },
-                          { q: 2, label: '模糊', sub: '短期巩固', tone: '#b45309' },
-                          { q: 3, label: '记住', sub: '按期复习', tone: '#0f766e' },
-                          { q: 4, label: '秒懂', sub: '拉长间隔', tone: '#059669' }
+                          { q: 1, label: '忘记', sub: '稍后重来', tone: 'var(--tone-danger)' },
+                          { q: 2, label: '模糊', sub: '短期巩固', tone: 'var(--tone-warn)' },
+                          { q: 3, label: '记住', sub: '按期复习', tone: 'var(--tone-ok)' },
+                          { q: 4, label: '秒懂', sub: '拉长间隔', tone: 'var(--tone-great)' }
                         ] as const
                       ).map((b) => (
                         <button
@@ -517,7 +519,7 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                   if (active) {
                     if (diff?.status === 'breaks_phrase') {
                       bg = 'rgba(239, 68, 68, 0.16)';
-                      color = '#dc2626';
+                      color = 'var(--tone-danger)';
                       symbol = '/';
                     } else {
                       bg = 'var(--accent-soft)';
@@ -526,7 +528,7 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                     }
                   } else if (slashResult && diff?.status === 'ai_only') {
                     bg = 'rgba(217, 119, 6, 0.14)';
-                    color = '#b45309';
+                    color = 'var(--tone-warn)';
                     symbol = '┆';
                   }
 
@@ -603,7 +605,7 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                               ? 'var(--accent-soft)'
                               : 'rgba(217, 119, 6, 0.16)',
                           color:
-                            slashResult.score >= 80 ? 'var(--accent-primary)' : '#b45309'
+                            slashResult.score >= 80 ? 'var(--accent-primary)' : 'var(--tone-warn)'
                         }}
                       >
                         匹配度 {slashResult.score}%

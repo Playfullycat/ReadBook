@@ -33,8 +33,27 @@ const THEME_OPTIONS: Array<{ id: ReaderTheme; label: string; icon: typeof Sun }>
 ];
 
 export function AppLayout() {
-  const { theme, setTheme } = useThemeStore();
+  const { theme, setTheme: setThemeLocal } = useThemeStore();
   const queryClient = useQueryClient();
+
+  const settingsQuery = useQuery({
+    queryKey: ['settings'],
+    queryFn: api.getSettings,
+    staleTime: 60_000
+  });
+
+  // Persist the theme to server reader settings too; otherwise the reader/settings
+  // pages re-apply the old server-side theme on next load.
+  const setTheme = (next: ReaderTheme) => {
+    setThemeLocal(next);
+    const reader = settingsQuery.data?.reader;
+    if (reader && reader.theme !== next) {
+      api
+        .updateReaderSettings({ ...reader, theme: next })
+        .then(() => queryClient.invalidateQueries({ queryKey: ['settings'] }))
+        .catch(() => undefined);
+    }
+  };
 
   const healthQuery = useQuery({
     queryKey: ['health'],
@@ -56,7 +75,7 @@ export function AppLayout() {
     <div className="min-h-screen flex flex-col md:flex-row">
       {/* Desktop Sidebar */}
       <aside
-        className="w-full md:w-64 shrink-0 border-b md:border-b-0 md:border-r flex flex-col justify-between"
+        className="w-full md:w-64 shrink-0 border-b md:border-b-0 md:border-r flex flex-col justify-between md:sticky md:top-0 md:h-screen md:overflow-y-auto"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)'
@@ -64,7 +83,7 @@ export function AppLayout() {
       >
         <div>
           {/* Brand Header */}
-          <div className="px-5 py-5 flex items-center justify-between md:justify-start gap-3">
+          <div className="px-4 md:px-5 py-3 md:py-5 flex items-center justify-between md:justify-start gap-3">
             <div className="flex items-center gap-3">
               <div
                 className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
@@ -79,18 +98,59 @@ export function AppLayout() {
                 </div>
               </div>
             </div>
+
+            {/* Mobile: compact theme switcher + logout (sidebar footer is hidden on small screens) */}
+            <div className="flex md:hidden items-center gap-1">
+              <div
+                className="flex items-center gap-0.5 p-0.5 rounded-lg"
+                style={{ backgroundColor: 'var(--bg-subtle)' }}
+              >
+                {THEME_OPTIONS.map(({ id, label, icon: Icon }) => {
+                  const active = theme === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setTheme(id)}
+                      title={label}
+                      aria-label={`切换到${label}主题`}
+                      className="p-1.5 rounded-md cursor-pointer transition-colors"
+                      style={
+                        active
+                          ? { backgroundColor: 'var(--bg-surface)', color: 'var(--accent-primary)' }
+                          : { color: 'var(--text-muted)' }
+                      }
+                    >
+                      <Icon className="w-4 h-4" />
+                    </button>
+                  );
+                })}
+              </div>
+              {authQuery.data?.passwordEnabled && (
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  title="退出登录"
+                  aria-label="退出登录"
+                  className="p-2 rounded-lg hover:bg-black/5 cursor-pointer text-muted"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              )}
+            </div>
           </div>
 
-          {/* Navigation */}
-          <nav className="px-3 pb-3 md:pb-6 flex md:flex-col gap-1 overflow-x-auto">
+          {/* Navigation: 6-column icon tabs on mobile, vertical list on desktop */}
+          <nav className="px-2 md:px-3 pb-2 md:pb-6 grid grid-cols-6 md:flex md:flex-col gap-0.5 md:gap-1">
             {NAV_ITEMS.map(({ to, label, sub, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}
                 end={end}
+                title={label}
                 className={({ isActive }) =>
-                  `flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors duration-150 shrink-0 cursor-pointer ${
-                    isActive ? '' : 'text-secondary hover:bg-black/5 dark:hover:bg-white/5'
+                  `flex flex-col md:flex-row items-center gap-0.5 md:gap-3 px-1 md:px-3 py-1.5 md:py-2.5 rounded-xl text-[10px] md:text-sm font-medium transition-colors duration-150 min-w-0 cursor-pointer ${
+                    isActive ? '' : 'text-secondary hover:bg-black/5'
                   }`
                 }
                 style={({ isActive }) =>
@@ -102,8 +162,8 @@ export function AppLayout() {
                     : undefined
                 }
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="whitespace-nowrap">{label}</span>
+                <Icon className="w-[18px] h-[18px] md:w-4 md:h-4 shrink-0" />
+                <span className="whitespace-nowrap max-w-full truncate">{label}</span>
                 <span className="hidden md:inline ml-auto text-[11px] opacity-65">{sub}</span>
               </NavLink>
             ))}
@@ -148,7 +208,7 @@ export function AppLayout() {
             <div className="flex items-center gap-1.5">
               <CheckCircle2
                 className="w-3.5 h-3.5"
-                style={{ color: healthQuery.data?.database.ready ? 'var(--accent-primary)' : '#d97706' }}
+                style={{ color: healthQuery.data?.database.ready ? 'var(--accent-primary)' : 'var(--phrase-border)' }}
               />
               <span>
                 SQLite {healthQuery.data?.database.journalMode?.toUpperCase() || '...'} · v

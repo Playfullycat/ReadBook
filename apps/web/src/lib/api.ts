@@ -38,6 +38,13 @@ import type {
   SentenceRecord,
   StartPreprocessInput,
   TrainingSessionRecord,
+  FishVoiceListRequestInput,
+  FishVoiceListResponse,
+  TtsCacheStats,
+  TtsSpeakRequestInput,
+  TtsSettingsUpdateInput,
+  TtsTestRequestInput,
+  TtsTestResult,
   UpdateBookInput,
   UpdateVocabItemInput,
   VocabAssessmentItem,
@@ -130,6 +137,61 @@ export const api = {
     request<AppSettingsPublic>('/api/settings/security/password', {
       method: 'PUT',
       body: JSON.stringify(input)
+    }),
+
+  // TTS Settings, Synthesis & Cache
+  updateTtsSettings: (input: TtsSettingsUpdateInput) =>
+    request<AppSettingsPublic>('/api/settings/tts', {
+      method: 'PUT',
+      body: JSON.stringify(input)
+    }),
+  testTtsConnection: async (input: TtsTestRequestInput): Promise<TtsTestResult> => {
+    const res = await fetch('/api/tts/test', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input)
+    });
+    const data = await res
+      .json()
+      .catch(() => ({ ok: false, provider: input.provider ?? 'openai_compatible', latencyMs: 0, error: `HTTP ${res.status}` }));
+    return data as TtsTestResult;
+  },
+  synthesizeTtsBlob: async (
+    input: TtsSpeakRequestInput,
+    signal?: AbortSignal
+  ): Promise<{ blob: Blob; contentType: string; cached: boolean; latencyMs: number }> => {
+    const res = await fetch('/api/tts/speak', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+      signal
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new ApiError(
+        (err as { error?: string }).error || `TTS 合成失败 (HTTP ${res.status})`,
+        res.status
+      );
+    }
+    const blob = await res.blob();
+    return {
+      blob,
+      contentType: res.headers.get('content-type') || 'audio/mpeg',
+      cached: res.headers.get('x-tts-cache') === 'HIT',
+      latencyMs: Number(res.headers.get('x-tts-latency-ms') || 0)
+    };
+  },
+  getTtsCacheStats: () => request<TtsCacheStats>('/api/tts/cache'),
+  listFishVoices: (input: Partial<FishVoiceListRequestInput>) =>
+    request<FishVoiceListResponse>('/api/tts/fish/voices', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    }),
+  clearTtsCache: () =>
+    request<{ clearedFiles: number }>('/api/tts/cache', {
+      method: 'DELETE'
     }),
 
   // Books & Reader

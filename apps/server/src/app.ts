@@ -13,6 +13,7 @@ import { VocabService } from './services/vocab.service.js';
 import { TrainingService } from './services/training.service.js';
 import { StudioService } from './services/studio.service.js';
 import { BackupService } from './services/backup.service.js';
+import { TtsService } from './services/tts.service.js';
 import { createAuthMiddleware } from './middleware/auth.middleware.js';
 import {
   createRateLimitMiddleware,
@@ -28,6 +29,7 @@ import { createVocabRoutes } from './routes/vocab.routes.js';
 import { createTrainingRoutes } from './routes/training.routes.js';
 import { createStudioRoutes } from './routes/studio.routes.js';
 import { createBackupRoutes } from './routes/backup.routes.js';
+import { createTtsRoutes } from './routes/tts.routes.js';
 
 export interface AppDependencies {
   config: ServerConfig;
@@ -48,6 +50,7 @@ export interface CreatedApp {
     trainingService: TrainingService;
     studioService: StudioService;
     backupService: BackupService;
+    ttsService: TtsService;
   };
 }
 
@@ -86,6 +89,7 @@ export function createAppWithServices({
     fetchImpl
   );
   const backupService = new BackupService(dbCtx, config, fetchImpl);
+  const ttsService = new TtsService(settingsService, config, fetchImpl);
 
   app.use('*', securityHeadersMiddleware());
 
@@ -118,6 +122,7 @@ export function createAppWithServices({
   app.route('/api/training', createTrainingRoutes(trainingService));
   app.route('/api/studio', createStudioRoutes(studioService, settingsService));
   app.route('/api/backups', createBackupRoutes(backupService));
+  app.route('/api/tts', createTtsRoutes(ttsService));
 
   app.all('/api/*', (c) => c.json({ error: 'API endpoint not found' }, 404));
 
@@ -167,7 +172,8 @@ export function createAppWithServices({
       vocabService,
       trainingService,
       studioService,
-      backupService
+      backupService,
+      ttsService
     }
   };
 }

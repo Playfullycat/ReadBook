@@ -5,6 +5,7 @@ import {
   aiTestRequestSchema,
   passwordUpdateSchema,
   readerSettingsSchema,
+  ttsSettingsUpdateSchema,
   vocabProfileSchema
 } from '@readbook/shared';
 import type { ServerConfig } from '../config.js';
@@ -60,6 +61,16 @@ export function createSettingsRoutes(
     });
 
     return c.json(result, result.ok ? 200 : 502);
+  });
+
+  app.put('/tts', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = ttsSettingsUpdateSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message || 'TTS 配置参数无效' }, 400);
+    }
+    const updated = settingsService.updateTtsSettings(parsed.data);
+    return c.json(updated);
   });
 
   app.put('/reader', async (c) => {

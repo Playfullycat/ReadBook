@@ -265,7 +265,7 @@ export function LibraryPage() {
           未找到与 “{searchQuery}” 匹配的书籍。
         </div>
       ) : (
-        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+        <div className="grid lg:grid-cols-2 gap-5">
           {filteredBooks.map((book) => {
             const sourceMeta = SOURCE_LABELS[book.sourceType];
             const progressPct =
@@ -291,12 +291,12 @@ export function LibraryPage() {
                     <img
                       src={book.coverUrl}
                       alt={book.title}
-                      className="w-20 h-28 rounded-xl object-cover shrink-0 border"
+                      className="w-24 h-32 rounded-xl object-cover shrink-0 border"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     />
                   ) : (
                     <div
-                      className="w-20 h-28 rounded-xl shrink-0 p-2.5 flex flex-col justify-between border relative overflow-hidden"
+                      className="w-24 h-32 rounded-xl shrink-0 p-2 flex flex-col justify-between border relative overflow-hidden"
                       style={{
                         backgroundColor: 'var(--bg-subtle)',
                         borderColor: 'var(--border-strong)'
@@ -307,12 +307,15 @@ export function LibraryPage() {
                         style={{ backgroundColor: sourceMeta.tone }}
                       />
                       <span
-                        className="text-[10px] font-bold uppercase tracking-wider pl-1"
+                        className="text-[9px] font-bold uppercase tracking-wider pl-1 truncate"
                         style={{ color: sourceMeta.tone }}
                       >
                         {sourceMeta.label}
                       </span>
-                      <div className="font-reading-serif text-xs font-semibold leading-snug line-clamp-3 pl-1">
+                      <div
+                        lang="en"
+                        className="font-reading-serif text-[11px] font-semibold leading-snug line-clamp-4 pl-1 break-words"
+                      >
                         {book.title}
                       </div>
                     </div>
@@ -333,9 +336,9 @@ export function LibraryPage() {
                         </span>
                         {book.preprocessStatus === 'done' && (
                           <span
-                            className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full"
+                            className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full whitespace-nowrap"
                             style={{
-                              backgroundColor: 'rgba(15, 118, 110, 0.14)',
+                              backgroundColor: 'var(--accent-soft)',
                               color: 'var(--accent-primary)'
                             }}
                           >
@@ -345,7 +348,7 @@ export function LibraryPage() {
                         )}
                         {book.preprocessStatus === 'partial' && !showJobPanel && (
                           <span
-                            className="text-[10px] px-2 py-0.5 rounded-full text-amber-700 bg-amber-500/15"
+                            className="text-[10px] px-2 py-0.5 rounded-full whitespace-nowrap text-[color:var(--tone-warn)] bg-amber-500/15"
                           >
                             部分预处理
                           </span>
@@ -359,7 +362,7 @@ export function LibraryPage() {
                       )}
                     </div>
 
-                    <div className="flex items-center gap-3 text-[11px] text-muted pt-1">
+                    <div className="flex items-center gap-3 text-[11px] text-muted pt-1 whitespace-nowrap">
                       <span className="inline-flex items-center gap-1">
                         <Layers className="w-3 h-3" />
                         {book.totalChapters} 章
@@ -391,7 +394,7 @@ export function LibraryPage() {
                           />
                         )}
                         {job.status === 'paused' && (
-                          <Pause className="w-3.5 h-3.5 shrink-0 text-amber-700" />
+                          <Pause className="w-3.5 h-3.5 shrink-0 text-[color:var(--tone-warn)]" />
                         )}
                         {job.status === 'failed' && (
                           <AlertCircle className="w-3.5 h-3.5 shrink-0 text-red-600" />
@@ -450,7 +453,7 @@ export function LibraryPage() {
                     </div>
 
                     {job.status !== 'failed' && (
-                      <div className="h-1.5 rounded-full overflow-hidden bg-black/10">
+                      <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--hover-overlay)' }}>
                         <div
                           className="h-full rounded-full transition-all duration-300"
                           style={{
@@ -521,17 +524,17 @@ export function LibraryPage() {
                       </div>
                     </div>
                   ) : (
-                    <div className="flex items-center justify-between pt-0.5">
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
                       <button
                         type="button"
                         onClick={() => navigate(`/read/${book.id}/${book.lastChapterIndex}`)}
-                        className="text-xs font-semibold cursor-pointer hover:underline"
+                        className="text-xs font-semibold cursor-pointer hover:underline whitespace-nowrap"
                         style={{ color: 'var(--accent-primary)' }}
                       >
                         {book.lastReadAt ? '继续阅读 →' : '开始阅读 →'}
                       </button>
 
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1 shrink-0">
                         {!showJobPanel && (
                           <button
                             type="button"
@@ -541,7 +544,7 @@ export function LibraryPage() {
                               setPpScope('all');
                             }}
                             title="启动 AI 意群与词组预处理"
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-secondary hover:text-primary hover:bg-black/5 cursor-pointer transition-colors"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap text-secondary hover:text-primary hover:bg-black/5 cursor-pointer transition-colors"
                           >
                             <Zap className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
                             <span>{book.preprocessStatus === 'done' ? '升级分析' : 'AI 预处理'}</span>

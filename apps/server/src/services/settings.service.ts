@@ -1,10 +1,17 @@
 import {
   DEFAULT_READER_SETTINGS,
+  DEFAULT_TTS_SETTINGS,
   DEFAULT_VOCAB_PROFILE,
   type AiSettingsUpdateInput,
   type AppSettingsPublic,
   type BackupSettingsPublic,
   type ReaderSettings,
+  type TtsAccent,
+  type TtsCustomMethod,
+  type TtsFishLatency,
+  type TtsProvider,
+  type TtsResponseFormat,
+  type TtsSettingsUpdateInput,
   type VocabProfile
 } from '@readbook/shared';
 import type { DatabaseContext } from '../db/index.js';
@@ -34,11 +41,61 @@ interface StoredAiConfig {
   concurrency: number;
 }
 
+export interface TtsRuntimeConfig {
+  provider: TtsProvider;
+  accent: TtsAccent;
+  speed: number;
+  browserVoiceName: string;
+  browserPitch: number;
+  fishApiKey: string;
+  fishModel: string;
+  fishVoiceId: string;
+  fishVoiceLabel: string;
+  fishLatency: TtsFishLatency;
+  baseUrl: string;
+  apiKey: string;
+  reuseAiCredentials: boolean;
+  model: string;
+  voice: string;
+  responseFormat: TtsResponseFormat;
+  instructions: string;
+  customMethod: TtsCustomMethod;
+  customApiKeyHeader: string;
+  customHeaders: string;
+  customBodyTemplate: string;
+  fallbackToBrowser: boolean;
+}
+
+type StoredTtsConfig = Omit<TtsRuntimeConfig, 'apiKey' | 'fishApiKey'>;
+
+const DEFAULT_TTS_CONFIG: StoredTtsConfig = {
+  provider: DEFAULT_TTS_SETTINGS.provider,
+  accent: DEFAULT_TTS_SETTINGS.accent,
+  speed: DEFAULT_TTS_SETTINGS.speed,
+  browserVoiceName: DEFAULT_TTS_SETTINGS.browserVoiceName,
+  browserPitch: DEFAULT_TTS_SETTINGS.browserPitch,
+  fishModel: DEFAULT_TTS_SETTINGS.fishModel,
+  fishVoiceId: DEFAULT_TTS_SETTINGS.fishVoiceId,
+  fishVoiceLabel: DEFAULT_TTS_SETTINGS.fishVoiceLabel,
+  fishLatency: DEFAULT_TTS_SETTINGS.fishLatency,
+  baseUrl: DEFAULT_TTS_SETTINGS.baseUrl,
+  reuseAiCredentials: DEFAULT_TTS_SETTINGS.reuseAiCredentials,
+  model: DEFAULT_TTS_SETTINGS.model,
+  voice: DEFAULT_TTS_SETTINGS.voice,
+  responseFormat: DEFAULT_TTS_SETTINGS.responseFormat,
+  instructions: DEFAULT_TTS_SETTINGS.instructions,
+  customMethod: DEFAULT_TTS_SETTINGS.customMethod,
+  customApiKeyHeader: DEFAULT_TTS_SETTINGS.customApiKeyHeader,
+  customHeaders: DEFAULT_TTS_SETTINGS.customHeaders,
+  customBodyTemplate: DEFAULT_TTS_SETTINGS.customBodyTemplate,
+  fallbackToBrowser: DEFAULT_TTS_SETTINGS.fallbackToBrowser
+};
+
 const DEFAULT_AI_CONFIG: StoredAiConfig = {
   baseUrl: 'https://api.deepseek.com/v1',
   fastModel: 'deepseek-chat',
   strongModel: 'deepseek-chat',
-  timeoutMs: 45000,
+  timeoutMs: 90000,
   concurrency: 3
 };
 
@@ -146,6 +203,55 @@ export class SettingsService {
     return this.getPublicSettings();
   }
 
+  getTtsRuntimeConfig(): TtsRuntimeConfig {
+    const base = this.getJson<StoredTtsConfig>('tts.config', DEFAULT_TTS_CONFIG);
+    return {
+      ...base,
+      apiKey: this.getSecret('tts.apiKey'),
+      fishApiKey: this.getSecret('tts.fishApiKey')
+    };
+  }
+
+  updateTtsSettings(input: TtsSettingsUpdateInput): AppSettingsPublic {
+    const stored: StoredTtsConfig = {
+      provider: input.provider,
+      accent: input.accent,
+      speed: input.speed,
+      browserVoiceName: input.browserVoiceName,
+      browserPitch: input.browserPitch,
+      fishModel: input.fishModel.trim() || 's2.1-pro',
+      fishVoiceId: input.fishVoiceId.trim(),
+      fishVoiceLabel: input.fishVoiceLabel.trim(),
+      fishLatency: input.fishLatency,
+      baseUrl: input.baseUrl.trim(),
+      reuseAiCredentials: input.reuseAiCredentials,
+      model: input.model.trim(),
+      voice: input.voice.trim(),
+      responseFormat: input.responseFormat,
+      instructions: input.instructions.trim(),
+      customMethod: input.customMethod,
+      customApiKeyHeader: input.customApiKeyHeader.trim(),
+      customHeaders: input.customHeaders.trim(),
+      customBodyTemplate: input.customBodyTemplate.trim(),
+      fallbackToBrowser: input.fallbackToBrowser
+    };
+    this.setRaw('tts.config', JSON.stringify(stored), false);
+
+    if (input.clearApiKey) {
+      this.deleteRaw('tts.apiKey');
+    } else if (typeof input.apiKey === 'string' && input.apiKey.trim().length > 0) {
+      this.setRaw('tts.apiKey', input.apiKey.trim(), true);
+    }
+
+    if (input.clearFishApiKey) {
+      this.deleteRaw('tts.fishApiKey');
+    } else if (typeof input.fishApiKey === 'string' && input.fishApiKey.trim().length > 0) {
+      this.setRaw('tts.fishApiKey', input.fishApiKey.trim(), true);
+    }
+
+    return this.getPublicSettings();
+  }
+
   getReaderSettings(): ReaderSettings {
     return this.getJson<ReaderSettings>('reader.config', DEFAULT_READER_SETTINGS);
   }
@@ -224,6 +330,7 @@ export class SettingsService {
 
   getPublicSettings(): AppSettingsPublic {
     const ai = this.getAiRuntimeConfig();
+    const tts = this.getTtsRuntimeConfig();
     const auth = this.getAuthState();
     const backup = this.getJson<BackupSettingsPublic>('backup.config', DEFAULT_BACKUP_PUBLIC);
 
@@ -236,6 +343,32 @@ export class SettingsService {
         strongModel: ai.strongModel,
         timeoutMs: ai.timeoutMs,
         concurrency: ai.concurrency
+      },
+      tts: {
+        provider: tts.provider,
+        accent: tts.accent,
+        speed: tts.speed,
+        browserVoiceName: tts.browserVoiceName,
+        browserPitch: tts.browserPitch,
+        hasFishApiKey: tts.fishApiKey.length > 0,
+        fishApiKeyMasked: maskSecret(tts.fishApiKey),
+        fishModel: tts.fishModel,
+        fishVoiceId: tts.fishVoiceId,
+        fishVoiceLabel: tts.fishVoiceLabel,
+        fishLatency: tts.fishLatency,
+        baseUrl: tts.baseUrl,
+        hasApiKey: tts.apiKey.length > 0,
+        apiKeyMasked: maskSecret(tts.apiKey),
+        reuseAiCredentials: tts.reuseAiCredentials,
+        model: tts.model,
+        voice: tts.voice,
+        responseFormat: tts.responseFormat,
+        instructions: tts.instructions,
+        customMethod: tts.customMethod,
+        customApiKeyHeader: tts.customApiKeyHeader,
+        customHeaders: tts.customHeaders,
+        customBodyTemplate: tts.customBodyTemplate,
+        fallbackToBrowser: tts.fallbackToBrowser
       },
       reader: this.getReaderSettings(),
       vocabProfile: this.getVocabProfile(),

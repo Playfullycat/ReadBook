@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useThemeStore } from '../store/theme';
+import { TtsSettingsSection } from '../components/TtsSettingsSection';
 
 const CEFR_PRESETS: Array<{ level: CefrLevel; label: string; exam: string; words: number }> = [
   { level: 'A2', label: 'A2 基础', exam: '初中 / 约 2000 词', words: 2000 },
@@ -87,7 +88,7 @@ export function SettingsPage() {
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [fastModel, setFastModel] = useState('deepseek-chat');
   const [strongModel, setStrongModel] = useState('deepseek-chat');
-  const [timeoutMs, setTimeoutMs] = useState(45000);
+  const [timeoutMs, setTimeoutMs] = useState(90000);
   const [concurrency, setConcurrency] = useState(3);
   const [aiSaveMsg, setAiSaveMsg] = useState<string | null>(null);
   const [aiErrorMsg, setAiErrorMsg] = useState<string | null>(null);
@@ -244,7 +245,7 @@ export function SettingsPage() {
       <header className="space-y-1.5">
         <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">系统设置</h1>
         <p className="text-sm text-secondary">
-          配置 OpenAI 兼容 AI 模型、意群阅读视觉风格、词汇量画像及自托管访问安全。
+          配置 OpenAI 兼容 AI 模型、语音朗读 (TTS) 多音色与接口、意群阅读视觉风格、词汇量画像及自托管访问安全。
         </p>
       </header>
 
@@ -383,13 +384,13 @@ export function SettingsPage() {
           <div className="grid sm:grid-cols-2 gap-4">
             <div className="space-y-1.5">
               <label htmlFor="ai-timeout" className="block text-xs font-medium text-secondary">
-                单次请求超时：{Math.round(timeoutMs / 1000)} 秒
+                单次请求超时：{Math.round(timeoutMs / 1000)} 秒（推理/中转模型建议 60~90 秒）
               </label>
               <input
                 id="ai-timeout"
                 type="range"
-                min={10000}
-                max={120000}
+                min={15000}
+                max={180000}
                 step={5000}
                 value={timeoutMs}
                 onChange={(e) => setTimeoutMs(Number(e.target.value))}
@@ -499,7 +500,14 @@ export function SettingsPage() {
         </form>
       </section>
 
-      {/* Section 2: Chunk Reading Visual Preferences + Live Preview */}
+      {/* Section 2: TTS Voice & Custom Endpoint Settings */}
+      <TtsSettingsSection
+        ttsPublic={settingsQuery.data?.tts}
+        aiBaseUrl={aiPublic?.baseUrl}
+        aiHasApiKey={aiPublic?.hasApiKey}
+      />
+
+      {/* Section 3: Chunk Reading Visual Preferences + Live Preview */}
       <section className="surface-card rounded-2xl p-6 space-y-5">
         <div className="flex items-center gap-3">
           <div

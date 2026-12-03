@@ -34,7 +34,7 @@ export function AuthGate({ children }: AuthGateProps) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6">
         <div className="surface-card rounded-2xl p-6 max-w-md w-full space-y-3">
-          <div className="flex items-center gap-2 text-amber-700 font-semibold">
+          <div className="flex items-center gap-2 text-[color:var(--tone-warn)] font-semibold">
             <AlertCircle className="w-5 h-5" />
             <span>无法连接到后端服务</span>
           </div>

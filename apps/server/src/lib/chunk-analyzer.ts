@@ -87,6 +87,9 @@ interface RawAiChunk {
   text?: string;
   role?: string;
   gloss?: string;
+  t?: string;
+  r?: string;
+  g?: string;
 }
 
 interface RawAiPhrase {
@@ -97,17 +100,81 @@ interface RawAiPhrase {
   type?: string;
   meaning?: string;
   note?: string;
+  t?: string;
+  l?: string;
+  tp?: string;
+  m?: string;
+  n?: string;
 }
 
+type RawChunkEntry = RawAiChunk | [string, string?, string?];
+type RawPhraseEntry = RawAiPhrase | [string, string, string?, string?, string?];
+
 interface RawAiSentenceResult {
-  id?: string;
-  chunks?: RawAiChunk[];
-  phrases?: RawAiPhrase[];
+  id?: string | number;
+  i?: string | number;
+  chunks?: RawChunkEntry[];
+  c?: RawChunkEntry[];
+  phrases?: RawPhraseEntry[];
+  p?: RawPhraseEntry[];
   translation?: string;
+  t?: string;
   grammar?: {
     skeleton?: string;
     points?: string[];
+    sk?: string;
+    pts?: string[];
   };
+  g?: {
+    skeleton?: string;
+    points?: string[];
+    sk?: string;
+    pts?: string[];
+  };
+}
+
+function normalizeRawChunks(entries: RawChunkEntry[] | undefined): RawAiChunk[] | undefined {
+  if (!Array.isArray(entries)) return undefined;
+  return entries.map((entry) => {
+    if (Array.isArray(entry)) {
+      return {
+        text: typeof entry[0] === 'string' ? entry[0] : '',
+        gloss: typeof entry[1] === 'string' ? entry[1] : undefined,
+        role: typeof entry[2] === 'string' ? entry[2] : undefined
+      };
+    }
+    return {
+      start: entry.start,
+      end: entry.end,
+      text: entry.text ?? entry.t,
+      gloss: entry.gloss ?? entry.g,
+      role: entry.role ?? entry.r
+    };
+  });
+}
+
+function normalizeRawPhrases(entries: RawPhraseEntry[] | undefined): RawAiPhrase[] | undefined {
+  if (!Array.isArray(entries)) return undefined;
+  return entries.map((entry) => {
+    if (Array.isArray(entry)) {
+      return {
+        text: typeof entry[0] === 'string' ? entry[0] : '',
+        meaning: typeof entry[1] === 'string' ? entry[1] : '',
+        type: typeof entry[2] === 'string' ? entry[2] : undefined,
+        lemma: typeof entry[3] === 'string' ? entry[3] : undefined,
+        note: typeof entry[4] === 'string' ? entry[4] : undefined
+      };
+    }
+    return {
+      start: entry.start,
+      end: entry.end,
+      text: entry.text ?? entry.t,
+      meaning: entry.meaning ?? entry.m,
+      type: entry.type ?? entry.tp,
+      lemma: entry.lemma ?? entry.l,
+      note: entry.note ?? entry.n
+    };
+  });
 }
 
 /**
@@ -425,30 +492,29 @@ export function buildBatchAnalysisMessages(
   const includeTranslation = mode === 'standard' || mode === 'deep';
   const includeGrammar = mode === 'deep';
 
+  const schemaFields = [
+    '"id":"0"',
+    '"c":[["chunk","简短顺译","角色"]]',
+    '"p":[["multi-word phrase","简短释义","类型"]]'
+  ];
+  if (includeTranslation) schemaFields.push('"t":"自然中文译文"');
+  if (includeGrammar) schemaFields.push('"g":{"sk":"简短主干","pts":["要点1","要点2"]}');
+
   const systemPrompt = [
-    'You are an expert English Chunk Reading (意群阅读) linguist for Chinese learners.',
-    'Analyze each provided English sentence and return STRICT JSON ONLY (no markdown, no explanation outside JSON).',
-    'Core Rules:',
-    '1. CHUNKS (意群切分): Split every sentence sequentially into natural semantic chunks (typically 2-6 words each) from start to end without skipping or altering any words. NEVER split inside a multi-word phrase, compound noun (e.g. "meeting group", "working memory"), or phrasal verb (e.g. "move forward", "come up with", "look forward to").',
-    '2. Each chunk must include: "text" (exact substring), "role" (brief Chinese syntactic role like 主语/核心动作/时间状语/介词短语/从句), and "gloss" (concise left-to-right Chinese linear meaning 意群顺译).',
-    '3. PHRASES (词组优先识别): Extract ALL meaningful multi-word phrases, compound nouns (like "meeting group"), phrasal verbs ("move forward", "point out"), prepositional phrases ("in light of"), and idioms ("at the end of the day") of 2 to 6 words. Do NOT include single isolated words in "phrases". Provide exact "text", "lemma", "type" (复合名词短语/动词短语/介词短语/固定搭配/习语), contextual Chinese "meaning", and concise "note".',
-    includeTranslation
-      ? '4. TRANSLATION: Provide a natural, fluent Chinese "translation" for each sentence.'
-      : '4. Keep output concise (translation is optional in light mode).',
-    includeGrammar
-      ? '5. GRAMMAR: Provide "grammar": { "skeleton": "简洁主干提取", "points": ["核心语法/搭配亮点1", "亮点2"] }.'
-      : '',
-    'JSON Output Schema:',
-    '{ "sentences": [ { "id": "...", "chunks": [{ "text": "...", "role": "...", "gloss": "..." }], "phrases": [{ "text": "...", "lemma": "...", "type": "...", "meaning": "...", "note": "..." }]' +
-      (includeTranslation ? ', "translation": "..."' : '') +
-      (includeGrammar ? ', "grammar": { "skeleton": "...", "points": ["..."] }' : '') +
-      ' } ] }'
+    'English Chunk Reading (意群阅读) analyzer for Chinese learners. Output MINIFIED JSON ONLY (no markdown, no explanation, no reasoning).',
+    'Rules:',
+    '1. c (chunks): Split each sentence sequentially into natural 2-6 word semantic chunks covering EVERY word unchanged. NEVER break inside a compound noun (e.g. "meeting group") or phrasal verb ("move forward"). Format: [exact_text, concise_zh_gloss(<=10字), brief_role(2-4字 like 主语/谓语/宾语/状语/定语/从句)].',
+    '2. p (phrases): Extract ONLY genuinely useful 2-5 word collocations/phrasal verbs/idioms/compound nouns (max 4/sentence, skip trivial combos like "in the"/"of a", NO single words). Format: [exact_text, concise_zh_meaning(<=12字), type(复合名词/动词短语/介词短语/固定搭配/习语)]. Empty [] if none.',
+    includeTranslation ? '3. t: Natural fluent Chinese sentence translation.' : '3. Omit t to stay fast and concise.',
+    includeGrammar ? '4. g: {"sk":"concise core skeleton","pts":["<=25字要点",...]} (max 3 points).' : '',
+    `Schema: {"s":[{${schemaFields.join(',')}}]}`
   ]
     .filter(Boolean)
     .join('\n');
 
-  const userPayload = sentences.map((s) => ({
-    id: s.id,
+  // Use short numeric string IDs ("0", "1", ...) instead of 36-char UUIDs to slash token usage and latency
+  const userPayload = sentences.map((s, idx) => ({
+    id: String(idx),
     text: s.text
   }));
 
@@ -456,12 +522,17 @@ export function buildBatchAnalysisMessages(
     { role: 'system', content: systemPrompt },
     {
       role: 'user',
-      content: `Analyze these ${sentences.length} sentence(s) in "${mode}" mode:\n${JSON.stringify(userPayload, null, 2)}`
+      content: `Analyze these ${sentences.length} sentence(s) (${mode}):\n${JSON.stringify(userPayload)}`
     }
   ];
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+function isTimeoutOrParseError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /超时|AbortError|JSON|缺少 s\/sentences|返回内容为空/i.test(msg);
+}
+
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -473,10 +544,16 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
       if (isPermanentAuthError || attempt === maxRetries) {
         break;
       }
-      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+      await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
     }
   }
   throw lastError;
+}
+
+function estimateBatchMaxTokens(sentences: SentenceToAnalyze[], mode: ActivePreprocessMode): number {
+  const perSentence = mode === 'deep' ? 560 : mode === 'standard' ? 400 : 300;
+  const ceiling = mode === 'deep' ? 2800 : mode === 'standard' ? 2200 : 1800;
+  return Math.min(ceiling, Math.max(500, sentences.length * perSentence + 240));
 }
 
 export async function analyzeSentencesBatchWithAi(params: {
@@ -492,49 +569,110 @@ export async function analyzeSentencesBatchWithAi(params: {
   if (sentences.length === 0) return new Map();
 
   const messages = buildBatchAnalysisMessages(sentences, mode);
-  const parsed = await withRetry(async () => {
-    const completion = await createChatCompletion({
-      baseUrl: params.baseUrl,
-      apiKey: params.apiKey,
-      model: params.model,
-      messages,
-      temperature: 0.2,
-      timeoutMs: params.timeoutMs,
-      responseFormatJson: true,
-      fetchImpl: params.fetchImpl
-    });
+  const maxTokens = estimateBatchMaxTokens(sentences, mode);
 
-    const json = extractJsonObject<{ sentences?: RawAiSentenceResult[] }>(completion.content);
-    if (!Array.isArray(json.sentences)) {
-      throw new Error('AI 响应缺少 sentences 数组');
+  let parsed: RawAiSentenceResult[];
+  try {
+    // For multi-sentence batches, fail fast on timeout/truncation so we can bisect immediately instead of retrying the same huge batch 3x
+    const retries = sentences.length > 1 ? 0 : 1;
+    parsed = await withRetry(async () => {
+      const completion = await createChatCompletion({
+        baseUrl: params.baseUrl,
+        apiKey: params.apiKey,
+        model: params.model,
+        messages,
+        temperature: 0.15,
+        maxTokens,
+        timeoutMs: params.timeoutMs,
+        responseFormatJson: true,
+        fetchImpl: params.fetchImpl
+      });
+
+      const json = extractJsonObject<{
+        s?: RawAiSentenceResult[];
+        sentences?: RawAiSentenceResult[];
+      }>(completion.content);
+      const list = Array.isArray(json.s)
+        ? json.s
+        : Array.isArray(json.sentences)
+          ? json.sentences
+          : null;
+      if (!list) {
+        throw new Error('AI 响应缺少 s/sentences 数组');
+      }
+      return list;
+    }, retries);
+  } catch (err) {
+    if (sentences.length > 1 && isTimeoutOrParseError(err)) {
+      const mid = Math.ceil(sentences.length / 2);
+      const leftMap = await analyzeSentencesBatchWithAi({
+        ...params,
+        sentences: sentences.slice(0, mid)
+      });
+      const rightMap = await analyzeSentencesBatchWithAi({
+        ...params,
+        sentences: sentences.slice(mid)
+      });
+      const merged = new Map<string, AnalyzedSentencePayload>(leftMap);
+      for (const [k, v] of rightMap.entries()) {
+        merged.set(k, v);
+      }
+      return merged;
     }
-    return json.sentences;
-  });
+    throw err;
+  }
 
   const byId = new Map<string, RawAiSentenceResult>();
   parsed.forEach((item, idx) => {
-    const key = item.id || sentences[idx]?.id;
-    if (key) byId.set(key, item);
+    const rawId = item.id ?? item.i;
+    let resolvedId: string | undefined;
+    if (rawId !== undefined && rawId !== null) {
+      const strId = String(rawId).trim();
+      if (/^\d+$/.test(strId)) {
+        const numericIdx = Number(strId);
+        if (numericIdx >= 0 && numericIdx < sentences.length) {
+          resolvedId = sentences[numericIdx].id;
+        }
+      }
+      if (!resolvedId && sentences.some((s) => s.id === strId)) {
+        resolvedId = strId;
+      }
+    }
+    if (!resolvedId) {
+      resolvedId = sentences[idx]?.id;
+    }
+    if (resolvedId && !byId.has(resolvedId)) {
+      byId.set(resolvedId, item);
+    }
   });
 
   const results = new Map<string, AnalyzedSentencePayload>();
+  const missing: SentenceToAnalyze[] = [];
+
   for (const sent of sentences) {
     const raw = byId.get(sent.id);
     if (!raw) {
+      missing.push(sent);
       continue;
     }
 
-    const chunks = alignChunksToTokens(sent.tokens, raw.chunks);
-    const phrases = alignPhrasesToTokens(sent.tokens, raw.phrases, true);
-    const translation = typeof raw.translation === 'string' && raw.translation.trim()
-      ? raw.translation.trim()
-      : null;
+    const chunks = alignChunksToTokens(sent.tokens, normalizeRawChunks(raw.c ?? raw.chunks));
+    const phrases = alignPhrasesToTokens(
+      sent.tokens,
+      normalizeRawPhrases(raw.p ?? raw.phrases),
+      true
+    );
+    const rawTrans = raw.t ?? raw.translation;
+    const translation = typeof rawTrans === 'string' && rawTrans.trim() ? rawTrans.trim() : null;
+    const rawGrammar = raw.g ?? raw.grammar;
+    const skeleton = rawGrammar?.sk ?? rawGrammar?.skeleton;
+    const rawPoints = rawGrammar?.pts ?? rawGrammar?.points;
     const grammar: SentenceGrammar | null =
-      raw.grammar && typeof raw.grammar.skeleton === 'string' && raw.grammar.skeleton.trim()
+      typeof skeleton === 'string' && skeleton.trim()
         ? {
-            skeleton: raw.grammar.skeleton.trim(),
-            points: Array.isArray(raw.grammar.points)
-              ? raw.grammar.points.map((p) => String(p).trim()).filter(Boolean)
+            skeleton: skeleton.trim(),
+            points: Array.isArray(rawPoints)
+              ? rawPoints.map((p) => String(p).trim()).filter(Boolean)
               : []
           }
         : null;
@@ -546,6 +684,21 @@ export async function analyzeSentencesBatchWithAi(params: {
       translation,
       grammar
     });
+  }
+
+  // If the AI dropped 1+ sentences from a multi-sentence batch, fetch only the missing ones once
+  if (missing.length > 0 && missing.length < sentences.length) {
+    try {
+      const retryMap = await analyzeSentencesBatchWithAi({
+        ...params,
+        sentences: missing
+      });
+      for (const [k, v] of retryMap.entries()) {
+        results.set(k, v);
+      }
+    } catch {
+      // Keep the sentences we already succeeded on
+    }
   }
 
   return results;
@@ -594,7 +747,8 @@ Return STRICT JSON ONLY:
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt }
       ],
-      temperature: 0.2,
+      temperature: 0.15,
+      maxTokens: 320,
       timeoutMs: params.timeoutMs,
       responseFormatJson: true,
       fetchImpl: params.fetchImpl

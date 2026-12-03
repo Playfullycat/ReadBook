@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { VocabItemKind, VocabItemRecord } from '@readbook/shared';
@@ -18,6 +18,7 @@ import {
   Clock
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useTtsPlayer } from '../lib/tts';
 
 const KIND_LABELS: Record<VocabItemKind, { label: string; badgeBg: string; badgeText: string }> = {
   phrase: {
@@ -151,13 +152,16 @@ export function PhrasebookPage() {
     }
   });
 
+  const tts = useTtsPlayer();
+
+  useEffect(() => {
+    return () => {
+      tts.stop();
+    };
+  }, [tts.stop]);
+
   const speak = (text: string) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = 'en-US';
-    utter.rate = 0.95;
-    window.speechSynthesis.speak(utter);
+    tts.speak(text, { toggle: true });
   };
 
   const items = vocabQuery.data?.items ?? [];
@@ -342,7 +346,7 @@ export function PhrasebookPage() {
               {stats.total === 0 ? '还没有收藏任何词组或意群' : '当前筛选条件下没有结果'}
             </h2>
             <p className="text-xs text-secondary leading-relaxed">
-              在阅读器中点击任意词组（如 <strong>meeting group</strong>）或打开整句解析抽屉，点击「收藏整个词组 / 藏意群」即可沉淀到这里。
+              在阅读器中点击任意词组（如 <strong>meeting group</strong>）或打开整句解析抽屉，点击「收藏整个词组 / 收藏意群」即可沉淀到这里。
             </p>
           </div>
           <Link to="/" className="btn-primary no-underline inline-flex">
@@ -378,7 +382,7 @@ export function PhrasebookPage() {
                           backgroundColor: reviewMeta.isDue
                             ? 'rgba(217, 119, 6, 0.14)'
                             : 'var(--bg-subtle)',
-                          color: reviewMeta.isDue ? '#b45309' : 'var(--text-muted)'
+                          color: reviewMeta.isDue ? 'var(--tone-warn)' : 'var(--text-muted)'
                         }}
                       >
                         <Clock className="w-2.5 h-2.5" />
@@ -708,10 +712,10 @@ export function PhrasebookPage() {
                     <div className="grid grid-cols-4 gap-2">
                       {(
                         [
-                          { q: 1, label: '忘记', sub: '6小时后', tone: '#dc2626' },
-                          { q: 2, label: '模糊', sub: '稍后巩固', tone: '#b45309' },
-                          { q: 3, label: '记住', sub: '按期递增', tone: '#0f766e' },
-                          { q: 4, label: '秒懂', sub: '拉长间隔', tone: '#059669' }
+                          { q: 1, label: '忘记', sub: '6小时后', tone: 'var(--tone-danger)' },
+                          { q: 2, label: '模糊', sub: '稍后巩固', tone: 'var(--tone-warn)' },
+                          { q: 3, label: '记住', sub: '按期递增', tone: 'var(--tone-ok)' },
+                          { q: 4, label: '秒懂', sub: '拉长间隔', tone: 'var(--tone-great)' }
                         ] as const
                       ).map((btn) => (
                         <button

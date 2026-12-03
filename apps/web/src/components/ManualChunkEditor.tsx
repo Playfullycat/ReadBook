@@ -155,7 +155,7 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
           if (activeSplit) {
             if (diff?.status === 'breaks_phrase') {
               gapBg = 'rgba(239, 68, 68, 0.16)';
-              gapColor = '#dc2626';
+              gapColor = 'var(--tone-danger)';
               gapLabel = '/';
             } else if (diff?.status === 'exact') {
               gapBg = 'rgba(15, 118, 110, 0.16)';
@@ -168,7 +168,7 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
             }
           } else if (showAiCompare && aiSplitSet.has(idx)) {
             gapBg = 'rgba(217, 119, 6, 0.12)';
-            gapColor = '#b45309';
+            gapColor = 'var(--tone-warn)';
             gapLabel = '┆';
           }
 
@@ -332,8 +332,8 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
                     critique.score >= 80
                       ? 'var(--accent-primary)'
                       : critique.score >= 60
-                        ? '#b45309'
-                        : '#dc2626'
+                        ? 'var(--tone-warn)'
+                        : 'var(--tone-danger)'
                 }}
               >
                 {critique.score} 分

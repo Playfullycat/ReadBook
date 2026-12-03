@@ -14,6 +14,7 @@ export interface ServerConfig {
   dbPath: string;
   booksDir: string;
   backupsDir: string;
+  ttsCacheDir: string;
   webDistDir: string;
   appSecret: string;
   envAuthPassword: string | null;
@@ -55,12 +56,14 @@ export function loadConfig(overrides: Partial<{
   const dbPath = overrides.dbPath ?? path.join(dataDir, 'readbook.db');
   const booksDir = path.join(dataDir, 'books');
   const backupsDir = path.join(dataDir, 'backups');
+  const ttsCacheDir = path.join(dataDir, 'tts-cache');
   const webDistDir = path.resolve(process.env.WEB_DIST_DIR || path.join(workspaceRoot, 'apps/web/dist'));
 
   if (dbPath !== ':memory:') {
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(booksDir, { recursive: true });
     fs.mkdirSync(backupsDir, { recursive: true });
+    fs.mkdirSync(ttsCacheDir, { recursive: true });
   }
 
   const appSecret =
@@ -80,6 +83,7 @@ export function loadConfig(overrides: Partial<{
     dbPath,
     booksDir,
     backupsDir,
+    ttsCacheDir,
     webDistDir,
     appSecret,
     envAuthPassword,

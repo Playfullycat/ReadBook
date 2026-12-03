@@ -13,6 +13,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useTtsState } from '../lib/tts';
 
 interface SentenceDrawerProps {
   sentence: SentenceRecord;
@@ -34,6 +35,7 @@ export function SentenceDrawer({
   onSentenceAnalyzed
 }: SentenceDrawerProps) {
   const queryClient = useQueryClient();
+  const ttsState = useTtsState();
   const [savedSet, setSavedSet] = useState<Set<string>>(new Set());
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [metaText, setMetaText] = useState<string | null>(null);
@@ -127,8 +129,16 @@ export function SentenceDrawer({
                 onClick={() => onSpeak(sentence.text)}
                 className="btn-secondary py-1.5 px-2.5 text-xs"
               >
-                <Volume2 className="w-3.5 h-3.5" />
-                <span>朗读全句</span>
+                {ttsState.status === 'loading' && ttsState.activeText === sentence.text ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {ttsState.status === 'playing' && ttsState.activeText === sentence.text
+                    ? '停止朗读'
+                    : '朗读全句'}
+                </span>
               </button>
 
               <button

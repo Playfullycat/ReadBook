@@ -32,7 +32,40 @@ interface PreprocessJobRow {
 
 type SseListener = (event: PreprocessSseEvent) => void;
 
-const SENTENCES_PER_BATCH = 5;
+const BATCH_BUDGETS: Record<ActivePreprocessMode, { maxSentences: number; maxTokens: number }> = {
+  light: { maxSentences: 4, maxTokens: 90 },
+  standard: { maxSentences: 3, maxTokens: 75 },
+  deep: { maxSentences: 2, maxTokens: 60 }
+};
+
+function buildAdaptiveBatches(
+  sentences: SentenceToAnalyze[],
+  mode: ActivePreprocessMode
+): SentenceToAnalyze[][] {
+  const budget = BATCH_BUDGETS[mode];
+  const batches: SentenceToAnalyze[][] = [];
+  let current: SentenceToAnalyze[] = [];
+  let currentTokens = 0;
+
+  for (const sent of sentences) {
+    const len = Math.max(1, sent.tokens.length);
+    if (
+      current.length > 0 &&
+      (current.length >= budget.maxSentences || currentTokens + len > budget.maxTokens)
+    ) {
+      batches.push(current);
+      current = [];
+      currentTokens = 0;
+    }
+    current.push(sent);
+    currentTokens += len;
+  }
+
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
 
 function mapJobRow(row: PreprocessJobRow): PreprocessJobSummary {
   let targetChapters: number[] = [];
@@ -435,7 +468,7 @@ export class PreprocessService {
       .prepare(`UPDATE books SET preprocess_status = 'processing', updated_at = datetime('now') WHERE id = ?`)
       .run(job.bookId);
 
-    // Flatten into chapter-scoped batches of SENTENCES_PER_BATCH sentences
+    // Flatten into chapter-scoped adaptive word-budget batches to prevent long-sentence timeouts
     const batches: Array<{
       chapterId: string;
       chapterIndex: number;
@@ -447,11 +480,11 @@ export class PreprocessService {
         .prepare(`UPDATE chapters SET analysis_status = 'processing', updated_at = datetime('now') WHERE id = ?`)
         .run(ch.chapterId);
 
-      for (let i = 0; i < ch.sentences.length; i += SENTENCES_PER_BATCH) {
+      for (const chunked of buildAdaptiveBatches(ch.sentences, job.mode)) {
         batches.push({
           chapterId: ch.chapterId,
           chapterIndex: ch.chapterIndex,
-          sentences: ch.sentences.slice(i, i + SENTENCES_PER_BATCH)
+          sentences: chunked
         });
       }
     }

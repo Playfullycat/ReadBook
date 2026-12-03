@@ -6,7 +6,7 @@ export const aiSettingsUpdateSchema = z.object({
   clearApiKey: z.boolean().optional(),
   fastModel: z.string().trim().min(1, '请填写快速/经济模型名称'),
   strongModel: z.string().trim().min(1, '请填写深度/创作模型名称'),
-  timeoutMs: z.number().int().min(5000).max(180000).default(45000),
+  timeoutMs: z.number().int().min(5000).max(180000).default(90000),
   concurrency: z.number().int().min(1).max(8).default(3)
 });
 
@@ -15,6 +15,126 @@ export const aiTestRequestSchema = z.object({
   apiKey: z.string().optional(),
   model: z.string().trim().min(1).optional(),
   target: z.enum(['fast', 'strong']).default('fast')
+});
+
+export const ttsProviderSchema = z.enum(['browser', 'fish_audio', 'openai_compatible', 'custom_http']);
+export const ttsAccentSchema = z.enum(['en-US', 'en-GB', 'en-AU', 'en-CA', 'en-IN']);
+export const ttsResponseFormatSchema = z.enum(['mp3', 'opus', 'wav', 'aac']);
+export const ttsCustomMethodSchema = z.enum(['POST', 'GET']);
+export const ttsFishLatencySchema = z.enum(['normal', 'balanced']);
+
+export const ttsSettingsUpdateSchema = z
+  .object({
+    provider: ttsProviderSchema.default('browser'),
+    accent: ttsAccentSchema.default('en-US'),
+    speed: z.number().min(0.5).max(2.0).default(0.95),
+    browserVoiceName: z.string().max(200).default(''),
+    browserPitch: z.number().min(0.7).max(1.3).default(1.0),
+    fishApiKey: z.string().optional(),
+    clearFishApiKey: z.boolean().optional(),
+    fishModel: z.string().trim().max(100).default('s2.1-pro'),
+    fishVoiceId: z.string().trim().max(200).default(''),
+    fishVoiceLabel: z.string().trim().max(200).default(''),
+    fishLatency: ttsFishLatencySchema.default('balanced'),
+    baseUrl: z.string().trim().max(1000).default(''),
+    apiKey: z.string().optional(),
+    clearApiKey: z.boolean().optional(),
+    reuseAiCredentials: z.boolean().default(false),
+    model: z.string().trim().max(200).default('tts-1'),
+    voice: z.string().trim().max(200).default('nova'),
+    responseFormat: ttsResponseFormatSchema.default('mp3'),
+    instructions: z.string().trim().max(600).default(''),
+    customMethod: ttsCustomMethodSchema.default('POST'),
+    customApiKeyHeader: z.string().trim().max(100).default('Authorization'),
+    customHeaders: z.string().max(2000).default(''),
+    customBodyTemplate: z.string().max(4000).default(''),
+    fallbackToBrowser: z.boolean().default(true)
+  })
+  .superRefine((data, ctx) => {
+    if (data.provider === 'openai_compatible' && !data.reuseAiCredentials) {
+      if (!data.baseUrl) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['baseUrl'],
+          message: '请填写 OpenAI 兼容 TTS 接口地址，或勾选复用 AI 接口配置'
+        });
+      }
+    }
+    if (data.provider === 'custom_http' && !data.baseUrl) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['baseUrl'],
+        message: '请填写自定义 HTTP TTS 接口 URL'
+      });
+    }
+    if (data.baseUrl && !/^https?:\/\//i.test(data.baseUrl)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['baseUrl'],
+        message: 'TTS 接口地址必须以 http:// 或 https:// 开头'
+      });
+    }
+    if (data.customHeaders.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(data.customHeaders);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['customHeaders'],
+            message: '自定义请求头必须是 JSON 对象，例如 {"X-Foo": "bar"}'
+          });
+        }
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['customHeaders'],
+          message: '自定义请求头 JSON 格式有误'
+        });
+      }
+    }
+  });
+
+export const ttsSpeakRequestSchema = z.object({
+  text: z.string().trim().min(1, '朗读文本不能为空').max(2500, '单次朗读文本请控制在 2500 字符以内'),
+  voice: z.string().trim().max(200).optional(),
+  accent: ttsAccentSchema.optional(),
+  speed: z.number().min(0.5).max(2.0).optional()
+});
+
+export const ttsTestRequestSchema = z.object({
+  text: z
+    .string()
+    .trim()
+    .min(1)
+    .max(500)
+    .default('The meeting group decided to move forward with the new proposal.'),
+  provider: ttsProviderSchema.optional(),
+  accent: ttsAccentSchema.optional(),
+  speed: z.number().min(0.5).max(2.0).optional(),
+  fishApiKey: z.string().optional(),
+  fishModel: z.string().trim().max(100).optional(),
+  fishVoiceId: z.string().trim().max(200).optional(),
+  fishLatency: ttsFishLatencySchema.optional(),
+  baseUrl: z.string().trim().max(1000).optional(),
+  apiKey: z.string().optional(),
+  reuseAiCredentials: z.boolean().optional(),
+  model: z.string().trim().max(200).optional(),
+  voice: z.string().trim().max(200).optional(),
+  responseFormat: ttsResponseFormatSchema.optional(),
+  instructions: z.string().trim().max(600).optional(),
+  customMethod: ttsCustomMethodSchema.optional(),
+  customApiKeyHeader: z.string().trim().max(100).optional(),
+  customHeaders: z.string().max(2000).optional(),
+  customBodyTemplate: z.string().max(4000).optional()
+});
+
+export const fishVoiceListRequestSchema = z.object({
+  apiKey: z.string().optional(),
+  query: z.string().trim().max(100).optional().default(''),
+  self: z.boolean().optional().default(false),
+  page: z.number().int().min(1).max(200).optional().default(1),
+  pageSize: z.number().int().min(4).max(40).optional().default(12),
+  language: z.string().trim().max(10).optional().default('en')
 });
 
 export const readerSettingsSchema = z.object({
@@ -244,6 +364,10 @@ export const updateProgressSchema = z.object({
 
 export type AiSettingsUpdateInput = z.infer<typeof aiSettingsUpdateSchema>;
 export type AiTestRequestInput = z.infer<typeof aiTestRequestSchema>;
+export type TtsSettingsUpdateInput = z.infer<typeof ttsSettingsUpdateSchema>;
+export type TtsSpeakRequestInput = z.infer<typeof ttsSpeakRequestSchema>;
+export type TtsTestRequestInput = z.infer<typeof ttsTestRequestSchema>;
+export type FishVoiceListRequestInput = z.infer<typeof fishVoiceListRequestSchema>;
 export type ReaderSettingsInput = z.infer<typeof readerSettingsSchema>;
 export type VocabProfileInput = z.infer<typeof vocabProfileSchema>;
 export type PasswordUpdateInput = z.infer<typeof passwordUpdateSchema>;
