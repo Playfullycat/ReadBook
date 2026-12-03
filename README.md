@@ -61,6 +61,7 @@ docker compose up -d
 | `APP_SECRET` | 自动生成 | AES-256-GCM 加密主密钥（用于加密库中的 AI API Key 与远程备份密钥） |
 | `AUTH_PASSWORD` | 留空（关闭） | 单用户访问密码（若设置，将接管登录门禁；留空也可在网页「系统设置」中配置） |
 | `TZ` | `Asia/Shanghai` | 时区（决定每日打卡自然日与 Cron 定时备份时间） |
+| `PUID` / `PGID` | `1001` / `1001` | 容器内运行进程 UID/GID，启动入口会自动修正 `/app/data` 宿主机挂载目录权限后降权运行 |
 
 ---
 

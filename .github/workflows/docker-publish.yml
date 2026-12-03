@@ -61,3 +61,18 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Smoke test linux/amd64 image with root-owned bind mount
+        run: |
+          IMAGE_TAG=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1)
+          docker pull "$IMAGE_TAG"
+          sudo mkdir -p /tmp/readbook-bind-data
+          sudo chown root:root /tmp/readbook-bind-data
+          sudo chmod 755 /tmp/readbook-bind-data
+          docker run -d --name readbook-ci-smoke -p 127.0.0.1:18787:8787 -v /tmp/readbook-bind-data:/app/data "$IMAGE_TAG"
+          sleep 4
+          docker logs readbook-ci-smoke
+          curl -fsS http://127.0.0.1:18787/api/health | grep -q '"status":"ok"'
+          docker exec readbook-ci-smoke sh -c "grep -E '^(Uid|Gid):' /proc/1/status"
+          docker rm -f readbook-ci-smoke
+          sudo rm -rf /tmp/readbook-bind-data
