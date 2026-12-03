@@ -527,33 +527,66 @@ export function buildBatchAnalysisMessages(
   ];
 }
 
-function isTimeoutOrParseError(err: unknown): boolean {
+export function isPermanentAiError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /超时|AbortError|JSON|缺少 s\/sentences|返回内容为空/i.test(msg);
+  return /HTTP 401|HTTP 402|HTTP 403|API Key|invalid_api_key|insufficient_quota|余额不足/i.test(msg);
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+function isBisectableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /超时|AbortError|JSON|缺少 s\/sentences|返回内容为空|长度上限被截断|HTTP 504|HTTP 524/i.test(msg);
+}
+
+function isTransientNetworkOrRateError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /HTTP 429|HTTP 408|HTTP 500|HTTP 502|HTTP 503|HTTP 520|HTTP 522|网络请求中断|fetch failed|ECONNRESET|ETIMEDOUT|socket/i.test(
+    msg
+  );
+}
+
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  options: { maxGeneralRetries: number; maxTransientRetries?: number }
+): Promise<T> {
+  const maxTransient = options.maxTransientRetries ?? 3;
+  let generalAttempts = 0;
+  let transientAttempts = 0;
+
+  while (true) {
     try {
       return await fn();
     } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isPermanentAuthError = /HTTP 401|HTTP 403|HTTP 400|API Key/i.test(msg);
-      if (isPermanentAuthError || attempt === maxRetries) {
-        break;
+      if (isPermanentAiError(err)) {
+        throw err;
       }
-      await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isTransientNetworkOrRateError(err)) {
+        if (transientAttempts >= maxTransient) {
+          throw err;
+        }
+        transientAttempts += 1;
+        const isRateLimit = /HTTP 429|负载|rate/i.test(msg);
+        const baseMs = isRateLimit ? 2200 * transientAttempts : 1100 * transientAttempts;
+        const jitterMs = Math.floor(Math.random() * 450);
+        await new Promise((r) => setTimeout(r, baseMs + jitterMs));
+        continue;
+      }
+
+      if (generalAttempts >= options.maxGeneralRetries) {
+        throw err;
+      }
+      generalAttempts += 1;
+      await new Promise((r) => setTimeout(r, 700 * generalAttempts));
     }
   }
-  throw lastError;
 }
 
 function estimateBatchMaxTokens(sentences: SentenceToAnalyze[], mode: ActivePreprocessMode): number {
-  const perSentence = mode === 'deep' ? 560 : mode === 'standard' ? 400 : 300;
-  const ceiling = mode === 'deep' ? 2800 : mode === 'standard' ? 2200 : 1800;
-  return Math.min(ceiling, Math.max(500, sentences.length * perSentence + 240));
+  // Reasoning/thinking models (e.g. Gemini 2.5/4, DeepSeek-R1) count internal thinking tokens
+  // toward max_tokens (often 1,200-2,200 tokens per call). Keep generous headroom so output JSON
+  // is never truncated mid-stream; non-thinking models stop naturally at `}`.
+  const perSentence = mode === 'deep' ? 1400 : 1100;
+  return Math.min(8192, Math.max(4096, sentences.length * perSentence));
 }
 
 export async function analyzeSentencesBatchWithAi(params: {
@@ -573,37 +606,43 @@ export async function analyzeSentencesBatchWithAi(params: {
 
   let parsed: RawAiSentenceResult[];
   try {
-    // For multi-sentence batches, fail fast on timeout/truncation so we can bisect immediately instead of retrying the same huge batch 3x
-    const retries = sentences.length > 1 ? 0 : 1;
-    parsed = await withRetry(async () => {
-      const completion = await createChatCompletion({
-        baseUrl: params.baseUrl,
-        apiKey: params.apiKey,
-        model: params.model,
-        messages,
-        temperature: 0.15,
-        maxTokens,
-        timeoutMs: params.timeoutMs,
-        responseFormatJson: true,
-        fetchImpl: params.fetchImpl
-      });
+    // Multi-sentence batches retry transient 429/502/socket drops with backoff,
+    // but bisect immediately on timeout/JSON-parse issues instead of repeating a large batch.
+    parsed = await withRetry(
+      async () => {
+        const completion = await createChatCompletion({
+          baseUrl: params.baseUrl,
+          apiKey: params.apiKey,
+          model: params.model,
+          messages,
+          temperature: 0.15,
+          maxTokens,
+          timeoutMs: params.timeoutMs,
+          responseFormatJson: true,
+          fetchImpl: params.fetchImpl
+        });
 
-      const json = extractJsonObject<{
-        s?: RawAiSentenceResult[];
-        sentences?: RawAiSentenceResult[];
-      }>(completion.content);
-      const list = Array.isArray(json.s)
-        ? json.s
-        : Array.isArray(json.sentences)
-          ? json.sentences
-          : null;
-      if (!list) {
-        throw new Error('AI 响应缺少 s/sentences 数组');
+        const json = extractJsonObject<{
+          s?: RawAiSentenceResult[];
+          sentences?: RawAiSentenceResult[];
+        }>(completion.content);
+        const list = Array.isArray(json.s)
+          ? json.s
+          : Array.isArray(json.sentences)
+            ? json.sentences
+            : null;
+        if (!list) {
+          throw new Error('AI 响应缺少 s/sentences 数组');
+        }
+        return list;
+      },
+      {
+        maxGeneralRetries: sentences.length > 1 ? 0 : 2,
+        maxTransientRetries: 3
       }
-      return list;
-    }, retries);
+    );
   } catch (err) {
-    if (sentences.length > 1 && isTimeoutOrParseError(err)) {
+    if (sentences.length > 1 && isBisectableError(err)) {
       const mid = Math.ceil(sentences.length / 2);
       const leftMap = await analyzeSentencesBatchWithAi({
         ...params,
@@ -738,35 +777,38 @@ Return STRICT JSON ONLY:
 
   const userPrompt = `Sentence: "${params.sentenceText}"\nClicked/Selected: "${params.targetText}"`;
 
-  return withRetry(async () => {
-    const completion = await createChatCompletion({
-      baseUrl: params.baseUrl,
-      apiKey: params.apiKey,
-      model: params.model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt }
-      ],
-      temperature: 0.15,
-      maxTokens: 320,
-      timeoutMs: params.timeoutMs,
-      responseFormatJson: true,
-      fetchImpl: params.fetchImpl
-    });
+  return withRetry(
+    async () => {
+      const completion = await createChatCompletion({
+        baseUrl: params.baseUrl,
+        apiKey: params.apiKey,
+        model: params.model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        temperature: 0.15,
+        maxTokens: 2048,
+        timeoutMs: params.timeoutMs,
+        responseFormatJson: true,
+        fetchImpl: params.fetchImpl
+      });
 
-    const parsed = extractJsonObject<Partial<LivePhraseLookupAiResult>>(completion.content);
-    if (!parsed.meaning?.trim()) {
-      throw new Error('AI 未返回有效释义');
-    }
+      const parsed = extractJsonObject<Partial<LivePhraseLookupAiResult>>(completion.content);
+      if (!parsed.meaning?.trim()) {
+        throw new Error('AI 未返回有效释义');
+      }
 
-    return {
-      matchedType: parsed.matchedType === 'phrase' ? 'phrase' : 'word',
-      text: parsed.text?.trim() || params.targetText,
-      lemma: parsed.lemma?.trim() || params.targetText.toLowerCase(),
-      category: parsed.category?.trim() || (parsed.matchedType === 'phrase' ? '词组' : '单词'),
-      meaning: parsed.meaning.trim(),
-      note: parsed.note?.trim() || undefined,
-      wordMeaning: parsed.wordMeaning?.trim() || undefined
-    };
-  });
+      return {
+        matchedType: parsed.matchedType === 'phrase' ? 'phrase' : 'word',
+        text: parsed.text?.trim() || params.targetText,
+        lemma: parsed.lemma?.trim() || params.targetText.toLowerCase(),
+        category: parsed.category?.trim() || (parsed.matchedType === 'phrase' ? '词组' : '单词'),
+        meaning: parsed.meaning.trim(),
+        note: parsed.note?.trim() || undefined,
+        wordMeaning: parsed.wordMeaning?.trim() || undefined
+      };
+    },
+    { maxGeneralRetries: 1, maxTransientRetries: 2 }
+  );
 }

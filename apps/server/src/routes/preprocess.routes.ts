@@ -51,29 +51,42 @@ export function createPreprocessRoutes(preprocessService: PreprocessService): Ho
   });
 
   app.get('/events', (c) => {
+    // Disable Nginx / OpenResty / reverse-proxy response buffering so SSE frames flush immediately
+    c.header('X-Accel-Buffering', 'no');
+    c.header('Cache-Control', 'no-cache, no-transform');
+
     return streamSSE(c, async (stream) => {
+      let closed = false;
+      const safeWrite = (msg: { event: string; data: string }) => {
+        if (closed) return;
+        void stream.writeSSE(msg).catch(() => {
+          closed = true;
+        });
+      };
+
       const snapshot: PreprocessSseEvent = {
         type: 'snapshot',
         jobs: preprocessService.listJobs()
       };
-      await stream.writeSSE({
-        event: 'message',
-        data: JSON.stringify(snapshot)
-      });
+      await stream
+        .writeSSE({
+          event: 'message',
+          data: JSON.stringify(snapshot)
+        })
+        .catch(() => {
+          closed = true;
+        });
 
-      let closed = false;
       const unsubscribe = preprocessService.subscribe((evt) => {
-        if (closed) return;
-        void stream.writeSSE({
+        safeWrite({
           event: 'message',
           data: JSON.stringify(evt)
         });
       });
 
       const heartbeat = setInterval(() => {
-        if (closed) return;
-        void stream.writeSSE({ event: 'ping', data: 'ok' });
-      }, 25000);
+        safeWrite({ event: 'ping', data: 'ok' });
+      }, 15000);
 
       stream.onAbort(() => {
         closed = true;
@@ -82,6 +95,10 @@ export function createPreprocessRoutes(preprocessService: PreprocessService): Ho
       });
 
       await new Promise<void>((resolve) => {
+        if (closed) {
+          resolve();
+          return;
+        }
         stream.onAbort(() => resolve());
       });
     });

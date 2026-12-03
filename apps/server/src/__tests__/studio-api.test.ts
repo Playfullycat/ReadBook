@@ -14,7 +14,7 @@ function createMockStudioFetch(): typeof fetch {
 
     // 1) Batch chunk annotation call
     if (usr.includes('Analyze these')) {
-      const jsonStart = usr.indexOf('[');
+      const jsonStart = usr.lastIndexOf('\n[') + 1;
       const inputs = JSON.parse(usr.slice(jsonStart)) as Array<{ id: string; text: string }>;
       return new Response(
         JSON.stringify({

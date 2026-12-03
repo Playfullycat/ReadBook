@@ -15,7 +15,7 @@ function createMockAiFetch() {
 
     // Batch sentence analysis mock
     if (userMsg.includes('Analyze these')) {
-      const jsonStart = userMsg.indexOf('[');
+      const jsonStart = userMsg.lastIndexOf('\n[') + 1;
       const inputs = JSON.parse(userMsg.slice(jsonStart)) as Array<{ id: string; text: string }>;
       const sentences = inputs.map((item) => ({
         id: item.id,
@@ -260,6 +260,113 @@ describe('Stage 3: Preprocess Queue, On-Demand Analysis & Phrase-First Lookup', 
       const finished = services.preprocessService.getJob('job-interrupted')!;
       expect(finished.status).toBe('done');
       expect(finished.processedUnits).toBe(2);
+    } finally {
+      dbCtx.close();
+    }
+  });
+
+  it('survives reverse-engineered relays that strip system prompts, bare origins, and transient 502 hiccups', async () => {
+    const requestedUrls: string[] = [];
+    let attempt = 0;
+
+    const flakyRelayFetch: typeof fetch = async (url, init) => {
+      attempt++;
+      requestedUrls.push(String(url));
+
+      // Simulate transient gateway error on the very first call
+      if (attempt === 1) {
+        return new Response('<html>502 Bad Gateway</html>', { status: 502 });
+      }
+
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        messages?: Array<{ role: string; content: string }>;
+        max_tokens?: number;
+      };
+
+      // Verify generous max_tokens headroom for reasoning/thinking models
+      expect(body.max_tokens ?? 0).toBeGreaterThanOrEqual(4096);
+
+      // Simulate a relay pool (like VeilX/IDE-wrapped channels) that COMPLETELY drops `role: "system"`!
+      // If JSON schema instructions were not mirrored into `role: "user"`, return Markdown prose like the real bug.
+      const userMsg = body.messages?.find((m) => m.role === 'user')?.content || '';
+      if (!userMsg.includes('Output MINIFIED JSON ONLY') || !userMsg.includes('Schema: {"s":[')) {
+        return new Response(
+          JSON.stringify({
+            model: 'gemini-4-hydrogen',
+            choices: [{ message: { content: '### Sentence Analysis\nHere is a markdown breakdown...' } }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const jsonStart = userMsg.lastIndexOf('\n[') + 1;
+      const inputs = JSON.parse(userMsg.slice(jsonStart)) as Array<{ id: string; text: string }>;
+      const s = inputs.map((item) => ({
+        i: item.id,
+        c: [
+          [item.text.split(' ').slice(0, 3).join(' '), '前半意群'],
+          [item.text.split(' ').slice(3).join(' '), '后半意群']
+        ],
+        p: [],
+        t: `译文：${item.text}`
+      }));
+
+      return new Response(
+        JSON.stringify({
+          model: 'gemini-4-hydrogen',
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ s }) } }]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const config = loadConfig({ dbPath: ':memory:', envAuthPassword: null });
+    const dbCtx = createDatabase(':memory:');
+    const { app, services } = createAppWithServices({
+      config,
+      dbCtx,
+      fetchImpl: flakyRelayFetch
+    });
+
+    try {
+      // Bare origin without `/v1` + legacy 45000ms timeout setting
+      services.settingsService.updateAiSettings({
+        baseUrl: 'https://aihub.mock',
+        apiKey: 'sk-mock-relay',
+        fastModel: 'gemini-4-hydrogen',
+        strongModel: 'gemini-4-hydrogen',
+        timeoutMs: 45000,
+        concurrency: 2
+      });
+
+      const importRes = await app.request('/api/books/import-text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Relay Resilience Book',
+          sourceType: 'paste',
+          preprocessMode: 'standard',
+          preprocessScope: 'all',
+          content:
+            'First sentence runs through the relay. Second sentence tests mirrored prompt instructions. Third sentence confirms full completion.'
+        })
+      });
+      expect(importRes.status).toBe(201);
+      const { job } = await importRes.json();
+
+      await services.preprocessService.waitForIdle();
+
+      const updatedJob = services.preprocessService.getJob(job.id)!;
+      expect(updatedJob.status).toBe('done');
+      expect(updatedJob.processedUnits).toBe(3);
+      expect(updatedJob.progressPct).toBe(100);
+      expect(requestedUrls[0]).toBe('https://aihub.mock/v1/chat/completions');
+
+      // Also verify SSE endpoint emits anti-buffering header for Nginx reverse proxies
+      const abortCtrl = new AbortController();
+      const sseRes = await app.request('/api/preprocess/events', { signal: abortCtrl.signal });
+      expect(sseRes.headers.get('X-Accel-Buffering')).toBe('no');
+      abortCtrl.abort();
     } finally {
       dbCtx.close();
     }

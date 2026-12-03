@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
@@ -72,8 +72,26 @@ export function LibraryPage() {
 
   const jobsQuery = useQuery({
     queryKey: ['preprocess-jobs'],
-    queryFn: () => api.listPreprocessJobs()
+    queryFn: () => api.listPreprocessJobs(),
+    // Automatic polling fallback in case a reverse proxy buffers or drops SSE
+    refetchInterval: (query) => {
+      const list = query.state.data?.jobs ?? [];
+      return list.some((j) => j.status === 'running' || j.status === 'queued') ? 3000 : false;
+    }
   });
+
+  const hasActivePreprocessJobs = useMemo(
+    () => (jobsQuery.data?.jobs ?? []).some((j) => j.status === 'running' || j.status === 'queued'),
+    [jobsQuery.data]
+  );
+
+  const prevHadActiveJobsRef = useRef(false);
+  useEffect(() => {
+    if (prevHadActiveJobsRef.current && !hasActivePreprocessJobs) {
+      queryClient.invalidateQueries({ queryKey: ['books'] });
+    }
+    prevHadActiveJobsRef.current = hasActivePreprocessJobs;
+  }, [hasActivePreprocessJobs, queryClient]);
 
   const seedMutation = useMutation({
     mutationFn: api.seedSampleBook,

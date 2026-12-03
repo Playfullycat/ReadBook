@@ -109,7 +109,7 @@ describe('AI Chunk & Phrase Analyzer Alignment', () => {
         messages?: Array<{ role: string; content: string }>;
       };
       const userMsg = body.messages?.find((m) => m.role === 'user')?.content || '';
-      const arr = JSON.parse(userMsg.slice(userMsg.indexOf('['))) as Array<{
+      const arr = JSON.parse(userMsg.slice(userMsg.lastIndexOf('\n[') + 1)) as Array<{
         id: string;
         text: string;
       }>;

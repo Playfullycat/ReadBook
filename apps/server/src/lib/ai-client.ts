@@ -33,7 +33,47 @@ export function buildChatCompletionsUrl(baseUrl: string): string {
   if (cleaned.endsWith('/chat/completions')) {
     return cleaned;
   }
+  try {
+    const u = new URL(cleaned);
+    // If user entered a bare domain like https://aihub.dog without /v1, normalize to /v1/chat/completions
+    if (!u.pathname || u.pathname === '/') {
+      return `${cleaned}/v1/chat/completions`;
+    }
+  } catch {
+    // Fall through to standard append
+  }
   return `${cleaned}/chat/completions`;
+}
+
+/**
+ * Many third-party reverse-proxied relays (e.g. VeilX / IDE-channel pools) silently drop or
+ * overwrite `role: "system"` messages. When structured JSON output is requested, we mirror
+ * the system instructions into the first user message so the schema is never lost.
+ */
+function buildRelaySafeMessages(
+  messages: ChatMessage[],
+  mirrorSystemToUser: boolean
+): ChatMessage[] {
+  if (!mirrorSystemToUser) return messages;
+  const sys = messages
+    .filter((m) => m.role === 'system')
+    .map((m) => m.content.trim())
+    .filter(Boolean)
+    .join('\n\n');
+  if (!sys) return messages;
+
+  let injected = false;
+  return messages.map((m) => {
+    if (!injected && m.role === 'user') {
+      injected = true;
+      if (m.content.includes(sys)) return m;
+      return {
+        role: 'user',
+        content: `${sys}\n\n${m.content}`
+      };
+    }
+    return m;
+  });
 }
 
 export async function createChatCompletion(
@@ -54,9 +94,14 @@ export async function createChatCompletion(
       headers.Authorization = `Bearer ${options.apiKey.trim()}`;
     }
 
+    const effectiveMessages = buildRelaySafeMessages(
+      options.messages,
+      Boolean(options.responseFormatJson)
+    );
+
     const body: Record<string, unknown> = {
       model: options.model,
-      messages: options.messages,
+      messages: effectiveMessages,
       temperature: options.temperature ?? 0.3
     };
     if (options.maxTokens !== undefined) {
@@ -103,7 +148,7 @@ export async function createChatCompletion(
 
     const data = JSON.parse(rawText) as {
       model?: string;
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
       usage?: {
         prompt_tokens?: number;
         completion_tokens?: number;
@@ -111,8 +156,12 @@ export async function createChatCompletion(
       };
     };
 
-    const content = data.choices?.[0]?.message?.content?.trim();
+    const choice = data.choices?.[0];
+    const content = choice?.message?.content?.trim();
     if (!content) {
+      if (choice?.finish_reason === 'length') {
+        throw new Error('模型输出因 max_tokens 长度上限被截断（思考 Token 耗尽）');
+      }
       throw new Error('模型返回内容为空，请检查接口格式或模型名称');
     }
 
@@ -131,6 +180,12 @@ export async function createChatCompletion(
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error(`请求超时（>${timeoutMs}ms），请检查网络或调大超时时间`);
+    }
+    if (err instanceof TypeError && /fetch failed/i.test(err.message)) {
+      const cause = (err as TypeError & { cause?: { code?: string; message?: string } }).cause;
+      throw new Error(
+        `网络请求中断 (${cause?.code || cause?.message || err.message})`
+      );
     }
     throw err;
   } finally {
@@ -152,7 +207,7 @@ export async function testAiConnection(params: {
       apiKey: params.apiKey,
       model: params.model,
       timeoutMs: Math.min(params.timeoutMs ?? 20000, 30000),
-      maxTokens: 32,
+      maxTokens: 512,
       temperature: 0,
       messages: [
         { role: 'system', content: 'Reply concisely with OK and a 3-word English phrase.' },

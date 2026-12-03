@@ -11,6 +11,7 @@ import type { SettingsService } from './settings.service.js';
 import { AnalysisService, isAiReady } from './analysis.service.js';
 import {
   analyzeSentencesBatchWithAi,
+  isPermanentAiError,
   meetsAnalysisLevel,
   type ActivePreprocessMode,
   type SentenceToAnalyze
@@ -490,10 +491,42 @@ export class PreprocessService {
     }
 
     const model = job.mode === 'deep' ? ai.strongModel : ai.fastModel;
+    const effectiveTimeoutMs = Math.max(ai.timeoutMs || 60000, 60000);
     const concurrency = Math.max(1, Math.min(8, ai.concurrency || 3));
     let batchCursor = 0;
     let fatalError: string | null = null;
+    let lastBatchError: string | null = null;
+    let consecutiveFailures = 0;
+    const MAX_CONSECUTIVE_FAILURES = 5;
     const touchedChapters = new Set<string>();
+
+    const saveBatchResults = (
+      chapterId: string,
+      sentences: SentenceToAnalyze[],
+      resultMap: Map<string, Awaited<ReturnType<typeof analyzeSentencesBatchWithAi>> extends Map<string, infer V> ? V : never>
+    ): number => {
+      let savedCount = 0;
+      for (const sent of sentences) {
+        const payload = resultMap.get(sent.id);
+        if (payload) {
+          this.analysisService.saveSentenceAnalysis(sent.id, payload, job.mode);
+          savedCount++;
+        }
+      }
+      if (savedCount > 0) {
+        touchedChapters.add(chapterId);
+        const chMeta = this.analysisService.recomputeChapterAndBookStatus(chapterId);
+        if (chMeta) {
+          this.emit({
+            type: 'chapter_updated',
+            bookId: chMeta.bookId,
+            chapterIndex: chMeta.chapterIndex,
+            analysisStatus: chMeta.chapterStatus
+          });
+        }
+      }
+      return savedCount;
+    };
 
     const worker = async (): Promise<void> => {
       while (true) {
@@ -512,7 +545,7 @@ export class PreprocessService {
             baseUrl: ai.baseUrl,
             apiKey: ai.apiKey,
             model,
-            timeoutMs: ai.timeoutMs,
+            timeoutMs: effectiveTimeoutMs,
             fetchImpl: this.fetchImpl
           });
 
@@ -520,24 +553,9 @@ export class PreprocessService {
             return;
           }
 
-          let savedCount = 0;
-          for (const sent of batch.sentences) {
-            const payload = resultMap.get(sent.id);
-            if (payload) {
-              this.analysisService.saveSentenceAnalysis(sent.id, payload, job.mode);
-              savedCount++;
-            }
-          }
-
-          touchedChapters.add(batch.chapterId);
-          const chMeta = this.analysisService.recomputeChapterAndBookStatus(batch.chapterId);
-          if (chMeta) {
-            this.emit({
-              type: 'chapter_updated',
-              bookId: chMeta.bookId,
-              chapterIndex: chMeta.chapterIndex,
-              analysisStatus: chMeta.chapterStatus
-            });
+          const savedCount = saveBatchResults(batch.chapterId, batch.sentences, resultMap);
+          if (savedCount > 0) {
+            consecutiveFailures = 0;
           }
 
           processedUnits += savedCount;
@@ -547,19 +565,68 @@ export class PreprocessService {
             totalUnits: totalInScope
           });
         } catch (err) {
-          fatalError = err instanceof Error ? err.message : String(err);
-          return;
+          const msg = err instanceof Error ? err.message : String(err);
+          lastBatchError = msg;
+          if (isPermanentAiError(err)) {
+            fatalError = msg;
+            return;
+          }
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+            fatalError = `连续 ${consecutiveFailures} 批请求失败，已自动暂停中断（最后错误：${msg}）`;
+            return;
+          }
+          // Transient single-batch failure: keep going on remaining batches instead of aborting the whole book
+          await new Promise((r) => setTimeout(r, 1500));
         }
       }
     };
 
     await Promise.all(Array.from({ length: Math.min(concurrency, batches.length) }, () => worker()));
 
-    // Refresh chapter statuses for any chapters left in 'processing'
-    for (const ch of pendingByChapter) {
-      if (!touchedChapters.has(ch.chapterId)) {
-        this.analysisService.recomputeChapterAndBookStatus(ch.chapterId);
+    // Automatic sequential mop-up pass for any occasional skipped/failed sentences when relay is healthy
+    if (
+      !fatalError &&
+      !this.pauseRequests.has(jobId) &&
+      !this.cancelRequests.has(jobId)
+    ) {
+      const afterFirstPass = this.loadPendingSentences(job.bookId, job.targetChapters, job.mode);
+      const remainingCount = afterFirstPass.totalInScope - afterFirstPass.alreadyDone;
+      if (remainingCount > 0 && remainingCount <= 24) {
+        processedUnits = afterFirstPass.alreadyDone;
+        for (const ch of afterFirstPass.pendingByChapter) {
+          for (const sent of ch.sentences) {
+            if (this.pauseRequests.has(jobId) || this.cancelRequests.has(jobId)) break;
+            try {
+              const retryMap = await analyzeSentencesBatchWithAi({
+                sentences: [sent],
+                mode: job.mode,
+                baseUrl: ai.baseUrl,
+                apiKey: ai.apiKey,
+                model,
+                timeoutMs: effectiveTimeoutMs,
+                fetchImpl: this.fetchImpl
+              });
+              const saved = saveBatchResults(ch.chapterId, [sent], retryMap);
+              if (saved > 0) {
+                processedUnits += saved;
+                this.updateJobRecord(jobId, {
+                  status: 'running',
+                  processedUnits,
+                  totalUnits: totalInScope
+                });
+              }
+            } catch (err) {
+              lastBatchError = err instanceof Error ? err.message : String(err);
+            }
+          }
+        }
       }
+    }
+
+    // Refresh chapter statuses for all target chapters
+    for (const ch of pendingByChapter) {
+      this.analysisService.recomputeChapterAndBookStatus(ch.chapterId);
     }
 
     if (this.cancelRequests.has(jobId)) {
@@ -574,11 +641,21 @@ export class PreprocessService {
       return;
     }
 
-    if (fatalError) {
+    const finalState = this.loadPendingSentences(job.bookId, job.targetChapters, job.mode);
+    processedUnits = finalState.alreadyDone;
+    const stillMissing = finalState.totalInScope - finalState.alreadyDone;
+
+    if (fatalError || stillMissing > 0) {
+      const detail =
+        fatalError ||
+        `已完成 ${processedUnits}/${totalInScope} 句，剩余 ${stillMissing} 句因接口波动未完成（点击重试仅补跑剩余句子）${
+          lastBatchError ? `：${lastBatchError}` : ''
+        }`;
       this.updateJobRecord(jobId, {
         status: 'failed',
         processedUnits,
-        errorMessage: fatalError
+        totalUnits: totalInScope,
+        errorMessage: detail
       });
       this.dbCtx.db
         .prepare(

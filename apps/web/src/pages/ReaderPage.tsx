@@ -154,7 +154,12 @@ export function ReaderPage() {
 
   const jobsQuery = useQuery({
     queryKey: ['preprocess-jobs'],
-    queryFn: () => api.listPreprocessJobs()
+    queryFn: () => api.listPreprocessJobs(),
+    // Automatic polling fallback in case a reverse proxy buffers or drops SSE
+    refetchInterval: (query) => {
+      const list = query.state.data?.jobs ?? [];
+      return list.some((j) => j.status === 'running' || j.status === 'queued') ? 3000 : false;
+    }
   });
 
   const saveReaderMutation = useMutation({
@@ -439,6 +444,16 @@ export function ReaderPage() {
         j.targetChapters.includes(chapterIndex)
     );
   }, [jobsQuery.data, bookId, chapterIndex]);
+
+  // Keep chapter chunk highlights refreshed during/after polling even if SSE is blocked by a proxy
+  const prevJobProgressRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sig = activeBookJob ? `${activeBookJob.id}:${activeBookJob.processedUnits}` : null;
+    if (prevJobProgressRef.current !== null && prevJobProgressRef.current !== sig) {
+      refreshChapter();
+    }
+    prevJobProgressRef.current = sig;
+  }, [activeBookJob, refreshChapter]);
 
   const speakText = useCallback(
     (text: string, id?: string) => {
