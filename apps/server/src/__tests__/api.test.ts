@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
 import { createDatabase } from '../db/index.js';
@@ -201,6 +202,37 @@ describe('Core Stage 1 APIs', () => {
 
       const openRes = await app.request('/api/settings');
       expect(openRes.status).toBe(200);
+    } finally {
+      dbCtx.close();
+    }
+  });
+
+  it('serves PWA manifest.webmanifest and sw.js with strict MIME and no-cache headers', async () => {
+    const webPublicDir = path.resolve(import.meta.dirname, '../../../web/public');
+    const config = loadConfig({
+      dbPath: ':memory:',
+      envAuthPassword: 'secret-password',
+      webDistDir: webPublicDir
+    });
+    const dbCtx = createDatabase(':memory:');
+    const app = createApp({ config, dbCtx });
+
+    try {
+      const manifestRes = await app.request('/manifest.webmanifest');
+      expect(manifestRes.status).toBe(200);
+      expect(manifestRes.headers.get('content-type')).toContain('application/manifest+json');
+      expect(manifestRes.headers.get('cache-control')).toBe('no-cache');
+      const manifest = await manifestRes.json();
+      expect(manifest.short_name).toBe('ReadBook');
+      expect(manifest.display).toBe('standalone');
+
+      const swRes = await app.request('/sw.js');
+      expect(swRes.status).toBe(200);
+      expect(swRes.headers.get('content-type')).toContain('application/javascript');
+      expect(swRes.headers.get('cache-control')).toBe('no-cache');
+      expect(swRes.headers.get('service-worker-allowed')).toBe('/');
+      const swText = await swRes.text();
+      expect(swText).toContain('readbook-shell-v1');
     } finally {
       dbCtx.close();
     }

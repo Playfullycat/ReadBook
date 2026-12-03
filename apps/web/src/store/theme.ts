@@ -6,24 +6,39 @@ interface ThemeStore {
   setTheme: (theme: ReaderTheme) => void;
 }
 
+const THEME_WINDOW_COLORS: Record<ReaderTheme, string> = {
+  light: '#f8faf9',
+  sepia: '#f6f1e7',
+  dark: '#121619'
+};
+
+function applyDocumentTheme(theme: ReaderTheme): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.setAttribute('data-theme', theme);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute('content', THEME_WINDOW_COLORS[theme]);
+  }
+}
+
 function readInitialTheme(): ReaderTheme {
   try {
     const saved = localStorage.getItem('readbook_theme');
     if (saved === 'light' || saved === 'sepia' || saved === 'dark') {
-      document.documentElement.setAttribute('data-theme', saved);
+      applyDocumentTheme(saved);
       return saved;
     }
   } catch {
     // Ignore storage errors
   }
-  document.documentElement.setAttribute('data-theme', 'sepia');
+  applyDocumentTheme('sepia');
   return 'sepia';
 }
 
 export const useThemeStore = create<ThemeStore>((set) => ({
   theme: readInitialTheme(),
   setTheme: (theme) => {
-    document.documentElement.setAttribute('data-theme', theme);
+    applyDocumentTheme(theme);
     try {
       localStorage.setItem('readbook_theme', theme);
     } catch {

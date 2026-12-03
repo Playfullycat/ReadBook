@@ -129,6 +129,25 @@ export function createAppWithServices({
   // Production / Docker single-container static frontend hosting
   if (fs.existsSync(config.webDistDir)) {
     const relativeRoot = path.relative(process.cwd(), config.webDistDir) || '.';
+    app.get('/manifest.webmanifest', (c) => {
+      const manifestPath = path.join(config.webDistDir, 'manifest.webmanifest');
+      if (fs.existsSync(manifestPath)) {
+        c.header('Content-Type', 'application/manifest+json; charset=utf-8');
+        c.header('Cache-Control', 'no-cache');
+        return c.body(fs.readFileSync(manifestPath, 'utf8'));
+      }
+      return c.notFound();
+    });
+    app.get('/sw.js', (c) => {
+      const swPath = path.join(config.webDistDir, 'sw.js');
+      if (fs.existsSync(swPath)) {
+        c.header('Content-Type', 'application/javascript; charset=utf-8');
+        c.header('Cache-Control', 'no-cache');
+        c.header('Service-Worker-Allowed', '/');
+        return c.body(fs.readFileSync(swPath, 'utf8'));
+      }
+      return c.notFound();
+    });
     app.use('/assets/*', async (c, next) => {
       await next();
       if (c.res.status === 200) {

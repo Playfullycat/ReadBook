@@ -28,6 +28,7 @@ import {
 import { api } from '../lib/api';
 import { useThemeStore } from '../store/theme';
 import { TtsSettingsSection } from '../components/TtsSettingsSection';
+import { SettingsInstallCard } from '../components/InstallAppControl';
 
 const CEFR_PRESETS: Array<{ level: CefrLevel; label: string; exam: string; words: number }> = [
   { level: 'A2', label: 'A2 基础', exam: '初中 / 约 2000 词', words: 2000 },
@@ -905,6 +906,9 @@ export function SettingsPage() {
           )}
         </div>
       </section>
+
+      {/* Desktop / Mobile PWA Installation */}
+      <SettingsInstallCard />
 
       {/* Section 4: Security & System Diagnostics */}
       <div className="grid lg:grid-cols-2 gap-6">

@@ -16,6 +16,7 @@ import {
 import type { ReaderTheme } from '@readbook/shared';
 import { api } from '../lib/api';
 import { useThemeStore } from '../store/theme';
+import { MobileInstallIconButton, SidebarInstallButton } from './InstallAppControl';
 
 const NAV_ITEMS = [
   { to: '/', label: '书架', sub: 'Library', icon: BookOpen, end: true },
@@ -99,8 +100,9 @@ export function AppLayout() {
               </div>
             </div>
 
-            {/* Mobile: compact theme switcher + logout (sidebar footer is hidden on small screens) */}
+            {/* Mobile: compact install + theme switcher + logout (sidebar footer is hidden on small screens) */}
             <div className="flex md:hidden items-center gap-1">
+              <MobileInstallIconButton />
               <div
                 className="flex items-center gap-0.5 p-0.5 rounded-lg"
                 style={{ backgroundColor: 'var(--bg-subtle)' }}
@@ -170,11 +172,13 @@ export function AppLayout() {
           </nav>
         </div>
 
-        {/* Sidebar Footer: Theme & SQLite Status */}
+        {/* Sidebar Footer: Desktop App Install, Theme & SQLite Status */}
         <div
           className="hidden md:flex flex-col gap-3 p-4 border-t"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
+          <SidebarInstallButton />
+
           <div
             className="grid grid-cols-3 gap-1 p-1 rounded-xl"
             style={{ backgroundColor: 'var(--bg-subtle)' }}
