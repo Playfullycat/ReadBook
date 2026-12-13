@@ -257,7 +257,7 @@ class TtsController {
   private settleCurrent: ((r: PlayResult) => void) | null = null;
   private noticeTimer: number | null = null;
   private blobCache = new Map<string, string>();
-  private inflight = new Map<string, Promise<string>>();
+  private inflight = new Map<string, { promise: Promise<string>; controller: AbortController }>();
 
   // Queue (continuous reading)
   private queueItems: TtsQueueItem[] = [];
@@ -288,6 +288,10 @@ class TtsController {
   }
 
   dismissMessage(): void {
+    if (this.noticeTimer) {
+      window.clearTimeout(this.noticeTimer);
+      this.noticeTimer = null;
+    }
     this.setState({ notice: null, error: null });
   }
 
@@ -318,8 +322,16 @@ class TtsController {
     settle?.('cancelled');
   }
 
+  private abortAllInflight(): void {
+    for (const entry of this.inflight.values()) {
+      entry.controller.abort();
+    }
+    this.inflight.clear();
+  }
+
   stop(): void {
     this.cancelCurrent();
+    this.abortAllInflight();
     this.queueItems = [];
     this.queueSettings = null;
     this.queueForceBrowser = false;
@@ -333,6 +345,7 @@ class TtsController {
   }
 
   clearClientCache(): void {
+    this.abortAllInflight();
     for (const url of this.blobCache.values()) URL.revokeObjectURL(url);
     this.blobCache.clear();
   }
@@ -354,6 +367,9 @@ class TtsController {
       Number((o.speed ?? s.speed).toFixed(2)),
       s.responseFormat,
       s.instructions,
+      s.customMethod,
+      s.customHeaders,
+      s.customBodyTemplate,
       text
     ]);
   }
@@ -362,21 +378,24 @@ class TtsController {
     const key = this.remoteKey(text, s, o);
     const hit = this.blobCache.get(key);
     if (hit) {
-      // refresh LRU order
       this.blobCache.delete(key);
       this.blobCache.set(key, hit);
       return Promise.resolve(hit);
     }
 
-    let pending = this.inflight.get(key);
-    if (!pending) {
-      pending = api
-        .synthesizeTtsBlob({
-          text,
-          voice: this.remoteVoice(s, o.voice),
-          accent: o.accent ?? s.accent,
-          speed: o.speed ?? s.speed
-        })
+    let entry = this.inflight.get(key);
+    if (!entry) {
+      const controller = new AbortController();
+      const promise = api
+        .synthesizeTtsBlob(
+          {
+            text,
+            voice: this.remoteVoice(s, o.voice),
+            accent: o.accent ?? s.accent,
+            speed: o.speed ?? s.speed
+          },
+          controller.signal
+        )
         .then((res) => {
           const url = URL.createObjectURL(res.blob);
           this.blobCache.set(key, url);
@@ -390,10 +409,15 @@ class TtsController {
           }
           return url;
         });
-      this.inflight.set(key, pending);
-      pending.finally(() => this.inflight.delete(key)).catch(() => undefined);
+      entry = { promise, controller };
+      this.inflight.set(key, entry);
+      promise.finally(() => {
+        if (this.inflight.get(key) === entry) {
+          this.inflight.delete(key);
+        }
+      }).catch(() => undefined);
     }
-    return pending;
+    return entry.promise;
   }
 
   private playUrl(url: string, seq: number): Promise<PlayResult> {

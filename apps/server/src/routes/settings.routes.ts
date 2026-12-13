@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import { setCookie } from 'hono/cookie';
 import {
   aiSettingsUpdateSchema,
   aiTestRequestSchema,
@@ -11,7 +10,12 @@ import {
 import type { ServerConfig } from '../config.js';
 import type { SettingsService } from '../services/settings.service.js';
 import { testAiConnection } from '../lib/ai-client.js';
-import { createSessionToken, SESSION_COOKIE_NAME } from '../lib/auth.js';
+import {
+  clearSessionCookie,
+  createSessionToken,
+  setSessionCookie
+} from '../lib/auth.js';
+import { isSameUrlOrigin } from '../lib/url-guard.js';
 
 export function createSettingsRoutes(
   config: ServerConfig,
@@ -43,20 +47,40 @@ export function createSettingsRoutes(
     }
 
     const runtime = settingsService.getAiRuntimeConfig();
-    const baseUrl = parsed.data.baseUrl || runtime.baseUrl;
-    const apiKey =
+    const baseUrl = (parsed.data.baseUrl || runtime.baseUrl).trim();
+    const explicitKey =
       parsed.data.apiKey !== undefined && parsed.data.apiKey.trim().length > 0
         ? parsed.data.apiKey.trim()
-        : runtime.apiKey;
+        : undefined;
     const model =
       parsed.data.model ||
       (parsed.data.target === 'strong' ? runtime.strongModel : runtime.fastModel);
+
+    if (
+      parsed.data.baseUrl &&
+      !explicitKey &&
+      runtime.apiKey.length > 0 &&
+      !isSameUrlOrigin(baseUrl, runtime.baseUrl)
+    ) {
+      return c.json(
+        {
+          ok: false,
+          model,
+          latencyMs: 0,
+          error: '更换接口地址测试时，请重新输入对应的 API Key（或先保存新地址与密钥）'
+        },
+        400
+      );
+    }
+
+    const apiKey = explicitKey ?? runtime.apiKey;
 
     const result = await testAiConnection({
       baseUrl,
       apiKey,
       model,
       timeoutMs: runtime.timeoutMs,
+      allowPrivateNetwork: config.allowPrivateNetworkUrls,
       fetchImpl
     });
 
@@ -105,12 +129,9 @@ export function createSettingsRoutes(
       const auth = settingsService.getAuthState();
       if (auth.enabled && auth.verifier) {
         const token = createSessionToken(config.appSecret, auth.verifier);
-        setCookie(c, SESSION_COOKIE_NAME, token, {
-          httpOnly: true,
-          sameSite: 'Lax',
-          path: '/',
-          maxAge: 60 * 60 * 24 * 14
-        });
+        setSessionCookie(c, token, config);
+      } else {
+        clearSessionCookie(c, config);
       }
       return c.json(settingsService.getPublicSettings());
     } catch (err) {

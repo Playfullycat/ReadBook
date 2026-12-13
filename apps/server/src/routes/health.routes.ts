@@ -9,19 +9,25 @@ export function createHealthRoutes(dbCtx: DatabaseContext, config: ServerConfig)
   const app = new Hono();
 
   app.get('/', (c) => {
-    const ping = dbCtx.db.prepare('SELECT 1 AS ok').get() as { ok: number } | undefined;
+    let ready = false;
+    try {
+      const ping = dbCtx.db.prepare('SELECT 1 AS ok').get() as { ok: number } | undefined;
+      ready = ping?.ok === 1;
+    } catch {
+      ready = false;
+    }
     const payload: HealthResponse = {
-      status: 'ok',
+      status: ready ? 'ok' : 'degraded',
       version: config.version,
       uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
       timestamp: new Date().toISOString(),
       database: {
-        ready: ping?.ok === 1,
+        ready,
         journalMode: dbCtx.journalMode,
         schemaVersion: dbCtx.schemaVersion
       }
     };
-    return c.json(payload);
+    return c.json(payload, ready ? 200 : 503);
   });
 
   return app;

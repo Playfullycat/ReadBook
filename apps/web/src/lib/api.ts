@@ -13,6 +13,10 @@ import type {
   BookDetail,
   BookSummary,
   ChapterContent,
+  ChapterWebImportInput,
+  ChapterWebImportResponse,
+  ChapterWebPromptInput,
+  ChapterWebPromptResponse,
   ChunkCritiqueResponse,
   CompleteTrainingSessionInput,
   ContinueNovelInput,
@@ -37,6 +41,10 @@ import type {
   SentenceAnalysisResponse,
   SentenceRecord,
   StartPreprocessInput,
+  StudioWebImportInput,
+  StudioWebImportResponse,
+  StudioWebPromptResponse,
+  StudioWebTaskInput,
   TrainingSessionRecord,
   FishVoiceListRequestInput,
   FishVoiceListResponse,
@@ -68,6 +76,18 @@ export class ApiError extends Error {
   }
 }
 
+let unauthorizedListener: (() => void) | null = null;
+
+export function registerUnauthorizedHandler(listener: () => void): void {
+  unauthorizedListener = listener;
+}
+
+function notifyIfUnauthorized(status: number, url: string): void {
+  if (status === 401 && !url.startsWith('/api/auth/')) {
+    unauthorizedListener?.();
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const isFormData = init?.body instanceof FormData;
   const headers: Record<string, string> = isFormData
@@ -85,6 +105,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    notifyIfUnauthorized(res.status, url);
     const message =
       (data as { error?: string }).error || `请求失败 (HTTP ${res.status})`;
     const code = (data as { code?: string }).code;
@@ -120,7 +141,11 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input)
     });
-    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    if (res.status === 401) {
+      notifyIfUnauthorized(401, '/api/settings/test-ai');
+      return { ok: false, model: input.model || '', latencyMs: 0, error: '登录会话已过期，请重新登录' };
+    }
+    const data = await res.json().catch(() => ({ ok: false, model: input.model || '', latencyMs: 0, error: `HTTP ${res.status}` }));
     return data as AiTestResult;
   },
   updateReaderSettings: (input: ReaderSettings) =>
@@ -139,7 +164,6 @@ export const api = {
       body: JSON.stringify(input)
     }),
 
-  // TTS Settings, Synthesis & Cache
   updateTtsSettings: (input: TtsSettingsUpdateInput) =>
     request<AppSettingsPublic>('/api/settings/tts', {
       method: 'PUT',
@@ -152,6 +176,15 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input)
     });
+    if (res.status === 401) {
+      notifyIfUnauthorized(401, '/api/tts/test');
+      return {
+        ok: false,
+        provider: input.provider ?? 'openai_compatible',
+        latencyMs: 0,
+        error: '登录会话已过期，请重新登录'
+      };
+    }
     const data = await res
       .json()
       .catch(() => ({ ok: false, provider: input.provider ?? 'openai_compatible', latencyMs: 0, error: `HTTP ${res.status}` }));
@@ -169,6 +202,7 @@ export const api = {
       signal
     });
     if (!res.ok) {
+      notifyIfUnauthorized(res.status, '/api/tts/speak');
       const err = await res.json().catch(() => ({}));
       throw new ApiError(
         (err as { error?: string }).error || `TTS 合成失败 (HTTP ${res.status})`,
@@ -194,7 +228,6 @@ export const api = {
       method: 'DELETE'
     }),
 
-  // Books & Reader
   listBooks: () => request<{ books: BookSummary[] }>('/api/books'),
   getBookDetail: (bookId: string) => request<BookDetail>(`/api/books/${bookId}`),
   seedSampleBook: () =>
@@ -241,7 +274,6 @@ export const api = {
       body: JSON.stringify({ progressParagraph })
     }),
 
-  // Preprocess Queue
   listPreprocessJobs: (bookId?: string) =>
     request<{ jobs: PreprocessJobSummary[] }>(
       bookId ? `/api/preprocess/jobs?bookId=${encodeURIComponent(bookId)}` : '/api/preprocess/jobs'
@@ -268,7 +300,6 @@ export const api = {
       method: 'POST'
     }),
 
-  // On-demand Analysis & Phrase Lookup
   analyzeSentence: (sentenceId: string, input: Partial<AnalyzeSentenceInput> = {}) =>
     request<SentenceAnalysisResponse>(`/api/analysis/sentence/${sentenceId}`, {
       method: 'POST',
@@ -294,8 +325,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(splitIndices !== undefined ? { splitIndices } : {})
     }),
+  getChapterWebPrompt: (
+    input: Omit<ChapterWebPromptInput, 'packetSize'> & { packetSize?: number }
+  ) =>
+    request<ChapterWebPromptResponse>('/api/analysis/web-prompt', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    }),
+  importChapterWebResponse: (input: ChapterWebImportInput) =>
+    request<ChapterWebImportResponse>('/api/analysis/web-import', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    }),
 
-  // Phrasebook & SM-2 SRS
   listVocab: (params?: {
     q?: string;
     kind?: VocabItemKind | '';
@@ -330,7 +372,6 @@ export const api = {
       method: 'DELETE'
     }),
 
-  // Pre-Reading & Daily Chunk Training
   getTrainingOverview: () => request<DailyTrainingOverview>('/api/training/overview'),
   getPreReadingWorkout: (bookId: string, chapterIndex: number, duration = 3) =>
     request<{ plan: WorkoutPlan }>(
@@ -372,7 +413,6 @@ export const api = {
       }
     ),
 
-  // AI Studio & Vocab Quick Assessment
   getAssessmentWords: () =>
     request<{ items: VocabAssessmentItem[] }>('/api/studio/assessment/words'),
   submitVocabAssessment: (input: VocabAssessmentSubmitInput) =>
@@ -402,8 +442,17 @@ export const api = {
         body: JSON.stringify(input)
       }
     ),
+  getStudioWebPrompt: (input: StudioWebTaskInput) =>
+    request<StudioWebPromptResponse>('/api/studio/web-prompt', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    }),
+  importStudioWebResponse: (input: StudioWebImportInput) =>
+    request<StudioWebImportResponse>('/api/studio/web-import', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    }),
 
-  // Local & Remote Backups
   getBackupStatus: () => request<BackupStatusResponse>('/api/backups/status'),
   updateBackupConfig: (input: BackupConfigUpdateInput) =>
     request<{ config: BackupSettingsPublic; status: BackupStatusResponse }>('/api/backups/config', {
@@ -417,6 +466,10 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input ?? {})
     });
+    if (res.status === 401) {
+      notifyIfUnauthorized(401, '/api/backups/test-remote');
+      return { ok: false, provider: input?.provider === 's3' ? 's3' : 'webdav', message: '登录会话已过期，请重新登录' };
+    }
     return (await res.json().catch(() => ({
       ok: false,
       provider: 'webdav',
@@ -431,6 +484,7 @@ export const api = {
       body: JSON.stringify({ encryptionPassword: encryptionPassword?.trim() || undefined })
     });
     if (!res.ok) {
+      notifyIfUnauthorized(res.status, '/api/backups/local/export');
       const err = await res.json().catch(() => ({}));
       throw new ApiError((err as { error?: string }).error || '导出备份失败', res.status);
     }

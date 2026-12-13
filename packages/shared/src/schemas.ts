@@ -234,9 +234,20 @@ export const updateVocabItemSchema = z.object({
   masteryLevel: z.number().int().min(0).max(5).optional()
 });
 
+export const REVIEW_QUALITY = {
+  AGAIN: 1,
+  HARD: 2,
+  GOOD: 3,
+  EASY: 4
+} as const;
+
 export const reviewVocabItemSchema = z.object({
-  /** 1=Again, 2=Hard, 3=Good, 4=Easy */
-  quality: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)])
+  quality: z.union([
+    z.literal(REVIEW_QUALITY.AGAIN),
+    z.literal(REVIEW_QUALITY.HARD),
+    z.literal(REVIEW_QUALITY.GOOD),
+    z.literal(REVIEW_QUALITY.EASY)
+  ])
 });
 
 export const completeTrainingSessionSchema = z.object({
@@ -362,6 +373,44 @@ export const updateProgressSchema = z.object({
   progressParagraph: z.number().int().min(0)
 });
 
+export const chapterWebPromptSchema = z.object({
+  bookId: z.string().min(1, '缺少书籍 ID'),
+  chapterIndex: z.number().int().min(0),
+  mode: activePreprocessModeSchema.default('standard'),
+  onlyPending: z.boolean().optional().default(true),
+  packetSize: z.number().int().min(10).max(80).optional().default(45)
+});
+
+export const chapterWebImportSchema = z.object({
+  bookId: z.string().min(1, '缺少书籍 ID'),
+  chapterIndex: z.number().int().min(0),
+  mode: activePreprocessModeSchema.default('standard'),
+  sentenceIds: z.array(z.string().min(1)).optional(),
+  force: z.boolean().optional().default(false),
+  rawResponse: z.string().trim().min(2, '请粘贴网页 AI 返回的 JSON 结果').max(500000)
+});
+
+export const studioWebTaskSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('article'),
+    params: generateArticleSchema
+  }),
+  z.object({
+    kind: z.literal('novel_create'),
+    params: createNovelSchema
+  }),
+  z.object({
+    kind: z.literal('novel_continue'),
+    bookId: z.string().min(1, '缺少小说书籍 ID'),
+    params: continueNovelSchema
+  })
+]);
+
+export const studioWebImportSchema = z.object({
+  task: studioWebTaskSchema,
+  rawResponse: z.string().trim().min(2, '请粘贴网页 AI 返回的 JSON 结果').max(500000)
+});
+
 export type AiSettingsUpdateInput = z.infer<typeof aiSettingsUpdateSchema>;
 export type AiTestRequestInput = z.infer<typeof aiTestRequestSchema>;
 export type TtsSettingsUpdateInput = z.infer<typeof ttsSettingsUpdateSchema>;
@@ -392,3 +441,7 @@ export type BackupConfigUpdateInput = z.infer<typeof backupConfigUpdateSchema>;
 export type RemoteRestoreInput = z.infer<typeof remoteRestoreSchema>;
 export type UpdateBookInput = z.infer<typeof updateBookSchema>;
 export type UpdateProgressInput = z.infer<typeof updateProgressSchema>;
+export type ChapterWebPromptInput = z.infer<typeof chapterWebPromptSchema>;
+export type ChapterWebImportInput = z.infer<typeof chapterWebImportSchema>;
+export type StudioWebTaskInput = z.infer<typeof studioWebTaskSchema>;
+export type StudioWebImportInput = z.infer<typeof studioWebImportSchema>;

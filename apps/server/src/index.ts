@@ -25,14 +25,42 @@ const server = serve(
   }
 );
 
-function shutdown(signal: string) {
+let shuttingDown = false;
+
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`[ReadBook] Received ${signal}, shutting down gracefully...`);
+
+  const forceTimer = setTimeout(() => {
+    try {
+      dbCtx.close();
+    } catch {}
+    process.exit(0);
+  }, 5000);
+  forceTimer.unref?.();
+
   services.backupService.stopScheduler();
-  server.close(() => {
-    dbCtx.close();
+  services.preprocessService.closeAllSseStreams();
+  await services.preprocessService.pauseAllAndDrain().catch(() => undefined);
+
+  const rawServer = server as unknown as {
+    close: (cb: () => void) => void;
+    closeAllConnections?: () => void;
+  };
+  rawServer.closeAllConnections?.();
+  rawServer.close(() => {
+    clearTimeout(forceTimer);
+    try {
+      dbCtx.close();
+    } catch {}
     process.exit(0);
   });
 }
 
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => {
+  void shutdown('SIGINT');
+});
+process.on('SIGTERM', () => {
+  void shutdown('SIGTERM');
+});

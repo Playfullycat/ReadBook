@@ -23,7 +23,6 @@ const listeners = new Set<() => void>();
 
 function detectStandalone(): boolean {
   if (typeof window === 'undefined') return false;
-  if (justInstalled) return true;
   if (
     window.matchMedia?.('(display-mode: standalone)').matches ||
     window.matchMedia?.('(display-mode: minimal-ui)').matches ||
@@ -100,9 +99,15 @@ export function initPwa(): void {
     recomputeSnapshot();
   });
 
-  const media = window.matchMedia?.('(display-mode: standalone)');
-  if (media?.addEventListener) {
-    media.addEventListener('change', () => recomputeSnapshot());
+  for (const query of [
+    '(display-mode: standalone)',
+    '(display-mode: minimal-ui)',
+    '(display-mode: window-controls-overlay)'
+  ]) {
+    const media = window.matchMedia?.(query);
+    if (media?.addEventListener) {
+      media.addEventListener('change', () => recomputeSnapshot());
+    }
   }
 
   if ('serviceWorker' in navigator) {

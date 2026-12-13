@@ -20,6 +20,7 @@ import type {
 } from '@readbook/shared';
 import type { DatabaseContext } from '../db/index.js';
 import type { ServerConfig } from '../config.js';
+import { isPathInsideDir, resolveContainedPath } from '../lib/url-guard.js';
 import {
   buildChapterSentences,
   parsePlainTextToChapters,
@@ -504,7 +505,10 @@ export class BookService {
     }
 
     if (this.config.dbPath !== ':memory:') {
-      fs.rmSync(path.join(this.config.booksDir, bookId), { recursive: true, force: true });
+      const safeDir = resolveContainedPath(this.config.booksDir, bookId);
+      if (safeDir) {
+        fs.rmSync(safeDir, { recursive: true, force: true });
+      }
     }
     return true;
   }
@@ -543,6 +547,7 @@ export class BookService {
 
     if (!row?.cover_path) return null;
     const absPath = path.resolve(this.config.dataDir, row.cover_path);
+    if (!isPathInsideDir(this.config.booksDir, absPath)) return null;
     if (!fs.existsSync(absPath)) return null;
 
     const ext = path.extname(absPath).toLowerCase();
@@ -553,7 +558,9 @@ export class BookService {
           ? 'image/webp'
           : ext === '.gif'
             ? 'image/gif'
-            : 'image/jpeg';
+            : ext === '.svg'
+              ? 'image/svg+xml'
+              : 'image/jpeg';
 
     return {
       data: fs.readFileSync(absPath),

@@ -26,11 +26,51 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Node.js 24 & verify tests before publishing image
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Run build, typecheck & test gate
+        run: |
+          npm ci
+          npm run build
+          npm run typecheck
+          npm test
+
       - name: Set up QEMU (for arm64 cross-builds)
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      - name: Build local linux/amd64 image for pre-publish smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: readbook:ci-smoke
+          cache-from: type=gha
+
+      - name: Smoke test linux/amd64 image & assert non-root UID 1001
+        run: |
+          cleanup() {
+            docker rm -f readbook-ci-smoke >/dev/null 2>&1 || true
+            sudo rm -rf /tmp/readbook-bind-data >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          sudo mkdir -p /tmp/readbook-bind-data
+          sudo chown root:root /tmp/readbook-bind-data
+          sudo chmod 755 /tmp/readbook-bind-data
+          docker run -d --name readbook-ci-smoke -p 127.0.0.1:18787:8787 -v /tmp/readbook-bind-data:/app/data readbook:ci-smoke
+          sleep 4
+          docker logs readbook-ci-smoke
+          curl -fsS http://127.0.0.1:18787/api/health | grep -q '"status":"ok"'
+          docker exec readbook-ci-smoke sh -c "grep -Eq '^Uid:[[:space:]]+1001[[:space:]]' /proc/1/status"
+          docker exec readbook-ci-smoke sh -c "grep -Eq '^Gid:[[:space:]]+1001[[:space:]]' /proc/1/status"
 
       - name: Log in to GitHub Container Registry (GHCR)
         uses: docker/login-action@v3
@@ -50,7 +90,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
-      - name: Build and push Docker image
+      - name: Build and push verified multi-arch Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -61,18 +101,3 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      - name: Smoke test linux/amd64 image with root-owned bind mount
-        run: |
-          IMAGE_TAG=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1)
-          docker pull "$IMAGE_TAG"
-          sudo mkdir -p /tmp/readbook-bind-data
-          sudo chown root:root /tmp/readbook-bind-data
-          sudo chmod 755 /tmp/readbook-bind-data
-          docker run -d --name readbook-ci-smoke -p 127.0.0.1:18787:8787 -v /tmp/readbook-bind-data:/app/data "$IMAGE_TAG"
-          sleep 4
-          docker logs readbook-ci-smoke
-          curl -fsS http://127.0.0.1:18787/api/health | grep -q '"status":"ok"'
-          docker exec readbook-ci-smoke sh -c "grep -E '^(Uid|Gid):' /proc/1/status"
-          docker rm -f readbook-ci-smoke
-          sudo rm -rf /tmp/readbook-bind-data

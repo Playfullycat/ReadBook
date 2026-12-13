@@ -133,6 +133,9 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
         queryClient.invalidateQueries({ queryKey: ['book', plan.bookId] });
       }
       onCompleted?.(res.overview);
+    },
+    onError: () => {
+      completedSentRef.current = false;
     }
   });
 
@@ -147,7 +150,10 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
 
   // Chunk Pacer timer engine
   useEffect(() => {
-    if (stage !== 'pacer' || !pacerRunning) return;
+    if (stage !== 'pacer' || !pacerRunning) {
+      if (speakPacer) tts.stop();
+      return;
+    }
     const chunks = plan.pacer.chunks;
     if (pacerIdx >= chunks.length) {
       setPacerRunning(false);
@@ -178,12 +184,17 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
     return () => window.clearTimeout(timer);
   }, [stage, pacerRunning, pacerIdx, wpm, plan.pacer.chunks, speakPacer, tts.speak]);
 
-  // Cleanup TTS playback on unmount
+  // Cleanup TTS playback on unmount & Escape key dismiss
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
     return () => {
+      window.removeEventListener('keydown', onKeyDown);
       tts.stop();
     };
-  }, [tts.stop]);
+  }, [onClose, tts.stop]);
 
   const avgSlashAccuracy = useMemo(() => {
     if (slashScores.length === 0) return 0;

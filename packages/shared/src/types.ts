@@ -120,7 +120,7 @@ export interface AiTestResult {
 }
 
 export interface HealthResponse {
-  status: 'ok';
+  status: 'ok' | 'degraded';
   version: string;
   uptimeSec: number;
   timestamp: string;

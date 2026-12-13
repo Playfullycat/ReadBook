@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { joinTokens, type SentenceRecord } from '@readbook/shared';
@@ -19,7 +19,7 @@ interface SentenceDrawerProps {
   sentence: SentenceRecord;
   bookId: string;
   chapterId: string;
-  onSpeak: (text: string) => void;
+  onSpeak: (text: string, id?: string) => void;
   onClose: () => void;
   onEnterManualChunking: (sentenceId: string) => void;
   onSentenceAnalyzed: () => void;
@@ -69,6 +69,19 @@ export function SentenceDrawer({
     sentence.activeChunkSource === 'user' && sentence.userChunks
       ? sentence.userChunks
       : sentence.aiChunks;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  const sentenceSpeakId = `sent:${sentence.id}`;
+  const isThisSentenceActive =
+    ttsState.activeId === sentenceSpeakId ||
+    ttsState.activeText === sentence.text.replace(/\s+/g, ' ').trim();
 
   return (
     <div
@@ -126,16 +139,16 @@ export function SentenceDrawer({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => onSpeak(sentence.text)}
+                onClick={() => onSpeak(sentence.text, sentenceSpeakId)}
                 className="btn-secondary py-1.5 px-2.5 text-xs"
               >
-                {ttsState.status === 'loading' && ttsState.activeText === sentence.text ? (
+                {ttsState.status === 'loading' && isThisSentenceActive ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <Volume2 className="w-3.5 h-3.5" />
                 )}
                 <span>
-                  {ttsState.status === 'playing' && ttsState.activeText === sentence.text
+                  {ttsState.status === 'playing' && isThisSentenceActive
                     ? '停止朗读'
                     : '朗读全句'}
                 </span>

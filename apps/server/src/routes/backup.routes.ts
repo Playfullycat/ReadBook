@@ -29,9 +29,24 @@ export function createBackupRoutes(backupService: BackupService): Hono {
   app.post('/test-remote', async (c) => {
     const body = await c.req.json().catch(() => null);
     let draft = undefined;
-    if (body && typeof body === 'object' && 'provider' in body) {
-      const parsed = backupConfigUpdateSchema.safeParse(body);
-      if (parsed.success) draft = parsed.data;
+    if (body !== null && body !== undefined) {
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        return c.json({ ok: false, provider: 'webdav', message: '远程备份测试参数无效' }, 400);
+      }
+      if (Object.keys(body).length > 0) {
+        const parsed = backupConfigUpdateSchema.safeParse(body);
+        if (!parsed.success) {
+          return c.json(
+            {
+              ok: false,
+              provider: 'webdav',
+              message: parsed.error.issues[0]?.message || '远程备份测试参数无效'
+            },
+            400
+          );
+        }
+        draft = parsed.data;
+      }
     }
 
     const result = await backupService.testRemoteConnection(draft);
@@ -39,9 +54,15 @@ export function createBackupRoutes(backupService: BackupService): Hono {
   });
 
   app.post('/local/export', async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { encryptionPassword?: string };
+    const rawBody = await c.req.json().catch(() => ({}));
+    const body =
+      rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+        ? (rawBody as { encryptionPassword?: unknown })
+        : {};
+    const password =
+      typeof body.encryptionPassword === 'string' ? body.encryptionPassword : undefined;
     try {
-      const exported = await backupService.exportLocalBackup(body.encryptionPassword);
+      const exported = await backupService.exportLocalBackup(password);
       return new Response(new Uint8Array(exported.buffer), {
         status: 200,
         headers: {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import {
   chunksToSplitIndices,
@@ -34,20 +34,18 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
     return [];
   }, [sentence.userChunks]);
 
+  const [trackedSentenceId, setTrackedSentenceId] = useState(sentence.id);
   const [splits, setSplits] = useState<number[]>(initialSplits);
   const [showAiCompare, setShowAiCompare] = useState(false);
   const [critique, setCritique] = useState<ChunkCritiqueResponse | null>(null);
   const [saveToast, setSaveToast] = useState<string | null>(null);
 
-  useEffect(() => {
-    setSplits(
-      sentence.userChunks && sentence.userChunks.length > 0
-        ? chunksToSplitIndices(sentence.userChunks)
-        : []
-    );
+  if (trackedSentenceId !== sentence.id) {
+    setTrackedSentenceId(sentence.id);
+    setSplits(initialSplits);
     setCritique(null);
     setSaveToast(null);
-  }, [sentence.id, sentence.userChunks]);
+  }
 
   const saveMutation = useMutation({
     mutationFn: (nextSplits: number[]) => api.saveUserChunks(sentence.id, nextSplits),

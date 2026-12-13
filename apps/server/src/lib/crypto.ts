@@ -29,14 +29,25 @@ export function decryptSecret(payload: string, appSecret: string): string {
   }
 
   const [ivHex, tagHex, dataHex] = parts;
+  const ivBuf = Buffer.from(ivHex, 'hex');
+  const tagBuf = Buffer.from(tagHex, 'hex');
+  if (ivBuf.length !== 12 || tagBuf.length !== 16) {
+    throw new Error('Corrupted encrypted secret IV or auth tag');
+  }
   const key = deriveAesKey(appSecret);
-  const decipher = crypto.createDecipheriv(ALGORITHM, key, Buffer.from(ivHex, 'hex'));
-  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  const decipher = crypto.createDecipheriv(ALGORITHM, key, ivBuf, { authTagLength: 16 });
+  decipher.setAuthTag(tagBuf);
   const decrypted = Buffer.concat([
     decipher.update(Buffer.from(dataHex, 'hex')),
     decipher.final()
   ]);
   return decrypted.toString('utf8');
+}
+
+export function constantTimeEqualStrings(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB) && a.length === b.length;
 }
 
 export function maskSecret(secret: string): string {
@@ -66,4 +77,23 @@ export function verifyPassword(password: string, storedHash: string): boolean {
     return false;
   }
   return crypto.timingSafeEqual(derived, expected);
+}
+
+export async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  const parts = storedHash.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') {
+    return false;
+  }
+  const [, salt, hashHex] = parts;
+  const expected = Buffer.from(hashHex, 'hex');
+  if (expected.length !== 64) {
+    return false;
+  }
+  const derived = await new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  });
+  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
 }

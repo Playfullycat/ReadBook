@@ -17,11 +17,13 @@ import {
 import type { DatabaseContext } from '../db/index.js';
 import type { ServerConfig } from '../config.js';
 import {
+  constantTimeEqualStrings,
   decryptSecret,
   encryptSecret,
   hashPassword,
   maskSecret,
-  verifyPassword
+  verifyPassword,
+  verifyPasswordAsync
 } from '../lib/crypto.js';
 
 export interface AiRuntimeConfig {
@@ -127,7 +129,22 @@ export class SettingsService {
   constructor(
     private readonly dbCtx: DatabaseContext,
     private readonly config: ServerConfig
-  ) {}
+  ) {
+    this.migrateLegacyEncryptedPasswordHash();
+  }
+
+  private migrateLegacyEncryptedPasswordHash(): void {
+    const row = this.getRaw('security.passwordHash');
+    if (!row || !row.value || !row.encrypted) return;
+    try {
+      const decrypted = decryptSecret(row.value, this.config.appSecret);
+      if (decrypted) {
+        this.setRaw('security.passwordHash', decrypted, false);
+      }
+    } catch {
+      // Leave encrypted row untouched so readPasswordHashState fails closed
+    }
+  }
 
   private getRaw(key: string): { value: string; encrypted: number } | undefined {
     const row = this.dbCtx.db
@@ -270,6 +287,22 @@ export class SettingsService {
     return this.getVocabProfile();
   }
 
+  private readPasswordHashState(): { hash: string | null; lockedBySecretMismatch: boolean } {
+    const row = this.getRaw('security.passwordHash');
+    if (!row || !row.value) {
+      return { hash: null, lockedBySecretMismatch: false };
+    }
+    if (!row.encrypted) {
+      return { hash: row.value, lockedBySecretMismatch: false };
+    }
+    try {
+      const decrypted = decryptSecret(row.value, this.config.appSecret);
+      return { hash: decrypted || null, lockedBySecretMismatch: false };
+    } catch {
+      return { hash: null, lockedBySecretMismatch: true };
+    }
+  }
+
   getAuthState(): {
     enabled: boolean;
     managedByEnv: boolean;
@@ -283,12 +316,20 @@ export class SettingsService {
       };
     }
 
-    const dbHash = this.getSecret('security.passwordHash');
-    if (dbHash) {
+    const pwState = this.readPasswordHashState();
+    if (pwState.lockedBySecretMismatch) {
       return {
         enabled: true,
         managedByEnv: false,
-        verifier: dbHash
+        verifier: 'locked:app_secret_mismatch'
+      };
+    }
+
+    if (pwState.hash) {
+      return {
+        enabled: true,
+        managedByEnv: false,
+        verifier: pwState.hash
       };
     }
 
@@ -301,11 +342,22 @@ export class SettingsService {
 
   verifyAccessPassword(password: string): boolean {
     if (this.config.envAuthPassword) {
-      return password === this.config.envAuthPassword;
+      return constantTimeEqualStrings(password, this.config.envAuthPassword);
     }
-    const dbHash = this.getSecret('security.passwordHash');
-    if (!dbHash) return true;
-    return verifyPassword(password, dbHash);
+    const pwState = this.readPasswordHashState();
+    if (pwState.lockedBySecretMismatch) return false;
+    if (!pwState.hash) return true;
+    return verifyPassword(password, pwState.hash);
+  }
+
+  async verifyAccessPasswordAsync(password: string): Promise<boolean> {
+    if (this.config.envAuthPassword) {
+      return constantTimeEqualStrings(password, this.config.envAuthPassword);
+    }
+    const pwState = this.readPasswordHashState();
+    if (pwState.lockedBySecretMismatch) return false;
+    if (!pwState.hash) return true;
+    return verifyPasswordAsync(password, pwState.hash);
   }
 
   updateAccessPassword(currentPassword: string | undefined, newPassword: string | null): void {
@@ -313,9 +365,13 @@ export class SettingsService {
       throw new Error('访问密码当前由环境变量 AUTH_PASSWORD 接管，请在部署配置中修改');
     }
 
-    const existingHash = this.getSecret('security.passwordHash');
-    if (existingHash) {
-      if (!currentPassword || !verifyPassword(currentPassword, existingHash)) {
+    const pwState = this.readPasswordHashState();
+    if (pwState.lockedBySecretMismatch) {
+      throw new Error('检测到历史加密密钥 APP_SECRET 不匹配，请先恢复原 APP_SECRET 或通过环境变量 AUTH_PASSWORD 接管');
+    }
+
+    if (pwState.hash) {
+      if (!currentPassword || !verifyPassword(currentPassword, pwState.hash)) {
         throw new Error('当前密码不正确');
       }
     }
@@ -324,15 +380,42 @@ export class SettingsService {
       this.deleteRaw('security.passwordHash');
     } else {
       const hashed = hashPassword(newPassword);
-      this.setRaw('security.passwordHash', hashed, true);
+      this.setRaw('security.passwordHash', hashed, false);
     }
+  }
+
+  getBackupPublicSettings(): BackupSettingsPublic {
+    const raw = this.getJson<Partial<BackupSettingsPublic>>('backup.config', {});
+    return {
+      provider: raw.provider ?? DEFAULT_BACKUP_PUBLIC.provider,
+      scheduleEnabled: raw.scheduleEnabled ?? DEFAULT_BACKUP_PUBLIC.scheduleEnabled,
+      cronExpression: raw.cronExpression ?? DEFAULT_BACKUP_PUBLIC.cronExpression,
+      retentionCount: raw.retentionCount ?? DEFAULT_BACKUP_PUBLIC.retentionCount,
+      encryptBackups: raw.encryptBackups ?? DEFAULT_BACKUP_PUBLIC.encryptBackups,
+      hasEncryptionPassword: this.getSecret('backup.encryptionPassword').length > 0,
+      webdav: {
+        url: raw.webdav?.url ?? DEFAULT_BACKUP_PUBLIC.webdav.url,
+        username: raw.webdav?.username ?? DEFAULT_BACKUP_PUBLIC.webdav.username,
+        remotePath: raw.webdav?.remotePath ?? DEFAULT_BACKUP_PUBLIC.webdav.remotePath,
+        hasPassword: this.getSecret('backup.webdavPassword').length > 0
+      },
+      s3: {
+        endpoint: raw.s3?.endpoint ?? DEFAULT_BACKUP_PUBLIC.s3.endpoint,
+        region: raw.s3?.region ?? DEFAULT_BACKUP_PUBLIC.s3.region,
+        bucket: raw.s3?.bucket ?? DEFAULT_BACKUP_PUBLIC.s3.bucket,
+        prefix: raw.s3?.prefix ?? DEFAULT_BACKUP_PUBLIC.s3.prefix,
+        accessKeyId: raw.s3?.accessKeyId ?? DEFAULT_BACKUP_PUBLIC.s3.accessKeyId,
+        forcePathStyle: raw.s3?.forcePathStyle ?? DEFAULT_BACKUP_PUBLIC.s3.forcePathStyle,
+        hasSecretAccessKey: this.getSecret('backup.s3SecretAccessKey').length > 0
+      }
+    };
   }
 
   getPublicSettings(): AppSettingsPublic {
     const ai = this.getAiRuntimeConfig();
     const tts = this.getTtsRuntimeConfig();
     const auth = this.getAuthState();
-    const backup = this.getJson<BackupSettingsPublic>('backup.config', DEFAULT_BACKUP_PUBLIC);
+    const backup = this.getBackupPublicSettings();
 
     return {
       ai: {

@@ -1,4 +1,5 @@
 import type { CefrLevel } from './types.js';
+import type { BookDetail } from './book-types.js';
 
 export type ArticleStyle = 'story' | 'editorial' | 'dialogue' | 'science';
 
@@ -49,4 +50,21 @@ export interface VocabAssessmentResult {
     known: number;
     total: number;
   }>;
+}
+
+export type StudioWebTaskKind = 'article' | 'novel_create' | 'novel_continue';
+
+export interface StudioWebPromptResponse {
+  kind: StudioWebTaskKind;
+  titleHint: string;
+  prompt: string;
+  targetReviewPhrases: string[];
+  nextChapterNumber?: number;
+}
+
+export interface StudioWebImportResponse {
+  kind: StudioWebTaskKind;
+  book: BookDetail;
+  chapterIndex: number;
+  usedReviewPhrases: string[];
 }

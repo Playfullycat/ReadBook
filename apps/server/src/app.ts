@@ -88,24 +88,28 @@ export function createAppWithServices({
     vocabService,
     fetchImpl
   );
-  const backupService = new BackupService(dbCtx, config, fetchImpl);
+  const backupService = new BackupService(dbCtx, config, fetchImpl, preprocessService);
   const ttsService = new TtsService(settingsService, config, fetchImpl);
 
   app.use('*', securityHeadersMiddleware());
 
-  app.use(
-    '/api/*',
-    cors({
-      origin: (origin) => origin || '*',
-      credentials: true
-    })
-  );
+  if (config.allowedOrigins.length > 0) {
+    const allowSet = new Set(config.allowedOrigins);
+    app.use(
+      '/api/*',
+      cors({
+        origin: (origin) => (origin && allowSet.has(origin) ? origin : null),
+        credentials: true
+      })
+    );
+  }
 
   app.use(
     '/api/auth/login',
     createRateLimitMiddleware({
       windowMs: 10 * 60 * 1000,
       maxRequests: 20,
+      trustProxy: config.trustProxy,
       message: '登录尝试过于频繁，请 10 分钟后再试'
     })
   );
@@ -117,7 +121,7 @@ export function createAppWithServices({
   app.route('/api/settings', createSettingsRoutes(config, settingsService, fetchImpl));
   app.route('/api/books', createBooksRoutes(bookService, preprocessService));
   app.route('/api/preprocess', createPreprocessRoutes(preprocessService));
-  app.route('/api/analysis', createAnalysisRoutes(analysisService));
+  app.route('/api/analysis', createAnalysisRoutes(analysisService, preprocessService));
   app.route('/api/vocab', createVocabRoutes(vocabService));
   app.route('/api/training', createTrainingRoutes(trainingService));
   app.route('/api/studio', createStudioRoutes(studioService, settingsService));
@@ -126,7 +130,6 @@ export function createAppWithServices({
 
   app.all('/api/*', (c) => c.json({ error: 'API endpoint not found' }, 404));
 
-  // Production / Docker single-container static frontend hosting
   if (fs.existsSync(config.webDistDir)) {
     const relativeRoot = path.relative(process.cwd(), config.webDistDir) || '.';
     app.get('/manifest.webmanifest', (c) => {
@@ -155,6 +158,7 @@ export function createAppWithServices({
       }
     });
     app.use('/*', serveStatic({ root: relativeRoot }));
+    app.all('/assets/*', (c) => c.notFound());
     app.get('*', (c) => {
       const indexHtmlPath = path.join(config.webDistDir, 'index.html');
       if (fs.existsSync(indexHtmlPath)) {

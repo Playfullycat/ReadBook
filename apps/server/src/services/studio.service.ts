@@ -7,7 +7,11 @@ import type {
   CreateNovelInput,
   GenerateArticleInput,
   NovelGenre,
-  StoryBible
+  StoryBible,
+  StudioWebImportInput,
+  StudioWebImportResponse,
+  StudioWebPromptResponse,
+  StudioWebTaskInput
 } from '@readbook/shared';
 import type { DatabaseContext } from '../db/index.js';
 import type { SettingsService } from './settings.service.js';
@@ -37,7 +41,19 @@ const GENRE_LABELS: Record<NovelGenre, string> = {
   slice_of_life: '温暖治愈 Slice of Life'
 };
 
+function formatWebStudioPrompt(systemPrompt: string, userPrompt: string): string {
+  return [
+    systemPrompt,
+    '',
+    userPrompt,
+    '',
+    'IMPORTANT: Reply with ONE raw JSON object matching the schema above only (no extra prose outside JSON).'
+  ].join('\n');
+}
+
 export class StudioService {
+  private readonly continuingBooks = new Set<string>();
+
   constructor(
     private readonly dbCtx: DatabaseContext,
     private readonly settingsService: SettingsService,
@@ -124,9 +140,7 @@ export class StudioService {
               this.analysisService.saveSentenceAnalysis(s.id, analyzed, 'standard');
             }
           }
-        } catch {
-          // Non-fatal: keep generated article intact even if a single annotation batch fails
-        }
+        } catch {}
       }
     };
 
@@ -181,13 +195,8 @@ export class StudioService {
     return { chapterId, wordCount };
   }
 
-  async generateArticle(input: GenerateArticleInput): Promise<{
-    book: BookDetail;
-    usedReviewPhrases: string[];
-  }> {
-    const ai = this.requireAi();
+  private prepareArticlePrompt(input: GenerateArticleInput) {
     const profile = this.settingsService.getVocabProfile();
-
     const cefrLevel: CefrLevel = input.cefrLevel ?? profile.cefrLevel;
     const vocabSize = input.vocabSize ?? profile.vocabSize;
     const unknownRatio = input.targetUnknownRatio ?? profile.targetUnknownRatio;
@@ -213,25 +222,29 @@ Return STRICT JSON ONLY:
   "paragraphs": ["Paragraph 1...", "Paragraph 2...", "..."]
 }`;
 
-    const completion = await createChatCompletion({
-      baseUrl: ai.baseUrl,
-      apiKey: ai.apiKey,
-      model: ai.strongModel,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: `Topic / Prompt: ${input.topic}` }
-      ],
-      temperature: 0.75,
-      timeoutMs: Math.max(ai.timeoutMs, 60000),
-      responseFormatJson: true,
-      fetchImpl: this.fetchImpl
-    });
+    return {
+      cefrLevel,
+      vocabSize,
+      targetPhrases,
+      systemPrompt,
+      userPrompt: `Topic / Prompt: ${input.topic}`,
+      titleHint: input.topic.slice(0, 80)
+    };
+  }
 
+  private async persistArticleFromRaw(
+    input: GenerateArticleInput,
+    rawContent: string,
+    prepared: ReturnType<StudioService['prepareArticlePrompt']>
+  ): Promise<{
+    book: BookDetail;
+    usedReviewPhrases: string[];
+  }> {
     const parsed = extractJsonObject<{
       title?: string;
       description?: string;
       paragraphs?: string[];
-    }>(completion.content);
+    }>(rawContent);
 
     const paragraphs = Array.isArray(parsed.paragraphs)
       ? parsed.paragraphs.map(String).filter((p) => p.trim().length > 0)
@@ -240,10 +253,13 @@ Return STRICT JSON ONLY:
       throw new Error('AI 未返回正文段落，请调整主题后重试');
     }
 
-    const title = parsed.title?.trim() || input.topic.slice(0, 80);
+    const title = parsed.title?.trim() || prepared.titleHint;
     const description =
-      parsed.description?.trim() || `AI 依据 ${cefrLevel}（${vocabSize} 词）水平定制生成的英文专题文章。`;
-    const levelTag = `${cefrLevel} · ${vocabSize}词`;
+      parsed.description?.trim() ||
+      `AI 依据 ${prepared.cefrLevel}（${prepared.vocabSize} 词）水平定制生成的英文专题文章。`;
+    const levelTag = `${prepared.cefrLevel} · ${prepared.vocabSize}词`;
+    const shouldAnnotate =
+      Boolean(input.annotateChunks) && isAiReady(this.settingsService.getAiRuntimeConfig());
 
     const bookId = crypto.randomUUID();
     const db = this.dbCtx.db;
@@ -256,7 +272,7 @@ Return STRICT JSON ONLY:
            id, title, author, description, source_type, level_tag,
            preprocess_status, preprocess_mode, total_chapters, word_count, last_chapter_index
          ) VALUES (?, ?, 'AI Graded Author', ?, 'ai_article', ?, 'none', ?, 1, 0, 0)`
-      ).run(bookId, title, description, levelTag, input.annotateChunks ? 'standard' : 'none');
+      ).run(bookId, title, description, levelTag, shouldAnnotate ? 'standard' : 'none');
 
       const inserted = this.insertChapterAndSentences(bookId, 0, title, paragraphs);
       chapterId = inserted.chapterId;
@@ -264,16 +280,18 @@ Return STRICT JSON ONLY:
       db.prepare('UPDATE books SET word_count = ? WHERE id = ?').run(inserted.wordCount, bookId);
       db.exec('COMMIT');
     } catch (err) {
-      db.exec('ROLLBACK');
+      if (db.isTransaction) {
+        db.exec('ROLLBACK');
+      }
       throw err;
     }
 
-    if (input.annotateChunks && chapterId) {
+    if (shouldAnnotate && chapterId) {
       await this.annotateChapterWithChunks(chapterId);
     }
 
     const fullTextLower = paragraphs.join(' ').toLowerCase();
-    const usedReviewPhrases = targetPhrases.filter((p) =>
+    const usedReviewPhrases = prepared.targetPhrases.filter((p) =>
       fullTextLower.includes(p.toLowerCase())
     );
 
@@ -281,20 +299,39 @@ Return STRICT JSON ONLY:
     return { book, usedReviewPhrases };
   }
 
-  async createNovel(input: CreateNovelInput): Promise<{
+  async generateArticle(input: GenerateArticleInput): Promise<{
     book: BookDetail;
     usedReviewPhrases: string[];
   }> {
     const ai = this.requireAi();
-    const profile = this.settingsService.getVocabProfile();
+    const prepared = this.prepareArticlePrompt(input);
 
+    const completion = await createChatCompletion({
+      baseUrl: ai.baseUrl,
+      apiKey: ai.apiKey,
+      model: ai.strongModel,
+      messages: [
+        { role: 'system', content: prepared.systemPrompt },
+        { role: 'user', content: prepared.userPrompt }
+      ],
+      temperature: 0.75,
+      timeoutMs: Math.max(ai.timeoutMs, 60000),
+      responseFormatJson: true,
+      fetchImpl: this.fetchImpl
+    });
+
+    return this.persistArticleFromRaw(input, completion.content, prepared);
+  }
+
+  private prepareNovelCreatePrompt(input: CreateNovelInput) {
+    const profile = this.settingsService.getVocabProfile();
     const cefrLevel: CefrLevel = input.cefrLevel ?? profile.cefrLevel;
     const vocabSize = input.vocabSize ?? profile.vocabSize;
     const unknownRatio = input.targetUnknownRatio ?? profile.targetUnknownRatio;
     const includeReview = input.includeReviewPhrases ?? profile.includeReviewPhrases;
     const targetPhrases = this.pickTargetReviewPhrases(includeReview, 6);
-
     const genreLabel = GENRE_LABELS[input.genre];
+
     const systemPrompt = `You are a bestselling graded-reader English novelist crafting a serialized novel for a Chinese learner practicing Chunk Reading.
 Calibration:
 - CEFR Level: ${cefrLevel} (approx. ${vocabSize} words, ~${unknownRatio}% fresh contextual expressions)
@@ -332,20 +369,25 @@ Return STRICT JSON ONLY:
         : `Invent a fresh, gripping ${genreLabel} premise with strong characters.`
     ].join('\n');
 
-    const completion = await createChatCompletion({
-      baseUrl: ai.baseUrl,
-      apiKey: ai.apiKey,
-      model: ai.strongModel,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt }
-      ],
-      temperature: 0.82,
-      timeoutMs: Math.max(ai.timeoutMs, 75000),
-      responseFormatJson: true,
-      fetchImpl: this.fetchImpl
-    });
+    return {
+      cefrLevel,
+      vocabSize,
+      genreLabel,
+      targetPhrases,
+      systemPrompt,
+      userPrompt,
+      titleHint: input.title?.trim() || `${genreLabel} 连载小说`
+    };
+  }
 
+  private async persistNovelCreateFromRaw(
+    input: CreateNovelInput,
+    rawContent: string,
+    prepared: ReturnType<StudioService['prepareNovelCreatePrompt']>
+  ): Promise<{
+    book: BookDetail;
+    usedReviewPhrases: string[];
+  }> {
     const parsed = extractJsonObject<{
       title?: string;
       description?: string;
@@ -356,7 +398,7 @@ Return STRICT JSON ONLY:
       paragraphs?: string[];
       storySummary?: string;
       nextPlotHooks?: string[];
-    }>(completion.content);
+    }>(rawContent);
 
     const paragraphs = Array.isArray(parsed.paragraphs)
       ? parsed.paragraphs.map(String).filter((p) => p.trim().length > 0)
@@ -365,22 +407,25 @@ Return STRICT JSON ONLY:
       throw new Error('AI 未返回小说第一章正文，请重试');
     }
 
-    const title = parsed.title?.trim() || input.title?.trim() || `Untitled ${genreLabel} Novel`;
+    const title =
+      parsed.title?.trim() || input.title?.trim() || `Untitled ${prepared.genreLabel} Novel`;
     const chapterTitle = parsed.chapterTitle?.trim() || 'Chapter 1';
-    const description = parsed.description?.trim() || `AI 依据 ${cefrLevel} 水平创作的 ${genreLabel} 连载小说。`;
-    const levelTag = `${cefrLevel} · ${vocabSize}词`;
+    const description =
+      parsed.description?.trim() ||
+      `AI 依据 ${prepared.cefrLevel} 水平创作的 ${prepared.genreLabel} 连载小说。`;
+    const levelTag = `${prepared.cefrLevel} · ${prepared.vocabSize}词`;
 
     const fullTextLower = paragraphs.join(' ').toLowerCase();
-    const usedReviewPhrases = targetPhrases.filter((p) =>
+    const usedReviewPhrases = prepared.targetPhrases.filter((p) =>
       fullTextLower.includes(p.toLowerCase())
     );
 
     const storyBible: StoryBible = {
-      genre: genreLabel,
+      genre: prepared.genreLabel,
       premise: input.premise || description,
       setting: parsed.setting?.trim() || '',
-      cefrLevel,
-      vocabSize,
+      cefrLevel: prepared.cefrLevel,
+      vocabSize: prepared.vocabSize,
       targetChapters: input.targetChapters,
       wordsPerChapter: input.wordsPerChapter,
       characters: Array.isArray(parsed.characters)
@@ -403,6 +448,8 @@ Return STRICT JSON ONLY:
       targetPhrasesUsed: usedReviewPhrases
     };
 
+    const shouldAnnotate =
+      Boolean(input.annotateChunks) && isAiReady(this.settingsService.getAiRuntimeConfig());
     const bookId = crypto.randomUUID();
     const db = this.dbCtx.db;
     let chapterId = '';
@@ -420,7 +467,7 @@ Return STRICT JSON ONLY:
         description,
         levelTag,
         JSON.stringify(storyBible),
-        input.annotateChunks ? 'standard' : 'none'
+        shouldAnnotate ? 'standard' : 'none'
       );
 
       const inserted = this.insertChapterAndSentences(bookId, 0, chapterTitle, paragraphs);
@@ -429,11 +476,13 @@ Return STRICT JSON ONLY:
       db.prepare('UPDATE books SET word_count = ? WHERE id = ?').run(inserted.wordCount, bookId);
       db.exec('COMMIT');
     } catch (err) {
-      db.exec('ROLLBACK');
+      if (db.isTransaction) {
+        db.exec('ROLLBACK');
+      }
       throw err;
     }
 
-    if (input.annotateChunks && chapterId) {
+    if (shouldAnnotate && chapterId) {
       await this.annotateChapterWithChunks(chapterId);
     }
 
@@ -443,15 +492,31 @@ Return STRICT JSON ONLY:
     };
   }
 
-  async continueNovelChapter(
-    bookId: string,
-    input: ContinueNovelInput
-  ): Promise<{
+  async createNovel(input: CreateNovelInput): Promise<{
     book: BookDetail;
-    newChapterIndex: number;
     usedReviewPhrases: string[];
   }> {
     const ai = this.requireAi();
+    const prepared = this.prepareNovelCreatePrompt(input);
+
+    const completion = await createChatCompletion({
+      baseUrl: ai.baseUrl,
+      apiKey: ai.apiKey,
+      model: ai.strongModel,
+      messages: [
+        { role: 'system', content: prepared.systemPrompt },
+        { role: 'user', content: prepared.userPrompt }
+      ],
+      temperature: 0.82,
+      timeoutMs: Math.max(ai.timeoutMs, 75000),
+      responseFormatJson: true,
+      fetchImpl: this.fetchImpl
+    });
+
+    return this.persistNovelCreateFromRaw(input, completion.content, prepared);
+  }
+
+  private prepareNovelContinuePrompt(bookId: string, input: ContinueNovelInput) {
     const existing = this.bookService.getBookDetail(bookId);
     if (!existing) {
       throw new Error('小说不存在');
@@ -468,7 +533,6 @@ Return STRICT JSON ONLY:
     const includeReview = input.includeReviewPhrases ?? profile.includeReviewPhrases;
     const targetPhrases = this.pickTargetReviewPhrases(includeReview, 5);
 
-    // Grab tail excerpt of previous chapter for seamless scene continuity
     const prevChapter = this.dbCtx.db
       .prepare('SELECT title, raw_text FROM chapters WHERE book_id = ? ORDER BY chapter_index DESC LIMIT 1')
       .get(bookId) as { title: string; raw_text: string } | undefined;
@@ -514,26 +578,34 @@ Return STRICT JSON ONLY:
       .filter(Boolean)
       .join('\n');
 
-    const completion = await createChatCompletion({
-      baseUrl: ai.baseUrl,
-      apiKey: ai.apiKey,
-      model: ai.strongModel,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt }
-      ],
-      temperature: 0.8,
-      timeoutMs: Math.max(ai.timeoutMs, 75000),
-      responseFormatJson: true,
-      fetchImpl: this.fetchImpl
-    });
+    return {
+      existing,
+      bible,
+      nextChapterIndex,
+      nextChapterNumber,
+      targetPhrases,
+      systemPrompt,
+      userPrompt,
+      titleHint: `${existing.title} · Chapter ${nextChapterNumber}`
+    };
+  }
 
+  private async persistNovelContinueFromRaw(
+    bookId: string,
+    input: ContinueNovelInput,
+    rawContent: string,
+    prepared: ReturnType<StudioService['prepareNovelContinuePrompt']>
+  ): Promise<{
+    book: BookDetail;
+    newChapterIndex: number;
+    usedReviewPhrases: string[];
+  }> {
     const parsed = extractJsonObject<{
       chapterTitle?: string;
       paragraphs?: string[];
       updatedSummary?: string;
       nextPlotHooks?: string[];
-    }>(completion.content);
+    }>(rawContent);
 
     const paragraphs = Array.isArray(parsed.paragraphs)
       ? parsed.paragraphs.map(String).filter((p) => p.trim().length > 0)
@@ -542,6 +614,7 @@ Return STRICT JSON ONLY:
       throw new Error('AI 未返回续写章节内容，请重试');
     }
 
+    const { bible, nextChapterIndex, nextChapterNumber, targetPhrases } = prepared;
     const chapterTitle = parsed.chapterTitle?.trim() || `Chapter ${nextChapterNumber}`;
     const fullTextLower = paragraphs.join(' ').toLowerCase();
     const usedReviewPhrases = targetPhrases.filter((p) =>
@@ -562,12 +635,18 @@ Return STRICT JSON ONLY:
 
     const db = this.dbCtx.db;
     let chapterId = '';
+    let actualChapterIndex = nextChapterIndex;
 
-    db.exec('BEGIN');
+    db.exec('BEGIN IMMEDIATE');
     try {
+      const maxRow = db
+        .prepare('SELECT COALESCE(MAX(chapter_index), -1) AS max_idx FROM chapters WHERE book_id = ?')
+        .get(bookId) as { max_idx: number };
+      actualChapterIndex = Number(maxRow.max_idx) + 1;
+
       const inserted = this.insertChapterAndSentences(
         bookId,
-        nextChapterIndex,
+        actualChapterIndex,
         chapterTitle,
         paragraphs
       );
@@ -584,19 +663,139 @@ Return STRICT JSON ONLY:
 
       db.exec('COMMIT');
     } catch (err) {
-      db.exec('ROLLBACK');
+      if (db.isTransaction) {
+        db.exec('ROLLBACK');
+      }
       throw err;
     }
 
-    if (input.annotateChunks && chapterId) {
+    const shouldAnnotate =
+      Boolean(input.annotateChunks) && isAiReady(this.settingsService.getAiRuntimeConfig());
+    if (shouldAnnotate && chapterId) {
       await this.annotateChapterWithChunks(chapterId);
     }
 
     return {
       book: this.bookService.getBookDetail(bookId)!,
-      newChapterIndex: nextChapterIndex,
+      newChapterIndex: actualChapterIndex,
       usedReviewPhrases
     };
+  }
+
+  async continueNovelChapter(
+    bookId: string,
+    input: ContinueNovelInput
+  ): Promise<{
+    book: BookDetail;
+    newChapterIndex: number;
+    usedReviewPhrases: string[];
+  }> {
+    const ai = this.requireAi();
+    if (this.continuingBooks.has(bookId)) {
+      throw new Error('当前小说正在生成下一章，请等待完成后再试');
+    }
+    this.continuingBooks.add(bookId);
+
+    try {
+      const prepared = this.prepareNovelContinuePrompt(bookId, input);
+      const completion = await createChatCompletion({
+        baseUrl: ai.baseUrl,
+        apiKey: ai.apiKey,
+        model: ai.strongModel,
+        messages: [
+          { role: 'system', content: prepared.systemPrompt },
+          { role: 'user', content: prepared.userPrompt }
+        ],
+        temperature: 0.8,
+        timeoutMs: Math.max(ai.timeoutMs, 75000),
+        responseFormatJson: true,
+        fetchImpl: this.fetchImpl
+      });
+
+      return await this.persistNovelContinueFromRaw(bookId, input, completion.content, prepared);
+    } finally {
+      this.continuingBooks.delete(bookId);
+    }
+  }
+
+  buildWebPrompt(task: StudioWebTaskInput): StudioWebPromptResponse {
+    if (task.kind === 'article') {
+      const prepared = this.prepareArticlePrompt(task.params);
+      return {
+        kind: 'article',
+        titleHint: prepared.titleHint,
+        prompt: formatWebStudioPrompt(prepared.systemPrompt, prepared.userPrompt),
+        targetReviewPhrases: prepared.targetPhrases
+      };
+    }
+
+    if (task.kind === 'novel_create') {
+      const prepared = this.prepareNovelCreatePrompt(task.params);
+      return {
+        kind: 'novel_create',
+        titleHint: prepared.titleHint,
+        prompt: formatWebStudioPrompt(prepared.systemPrompt, prepared.userPrompt),
+        targetReviewPhrases: prepared.targetPhrases
+      };
+    }
+
+    const prepared = this.prepareNovelContinuePrompt(task.bookId, task.params);
+    return {
+      kind: 'novel_continue',
+      titleHint: prepared.titleHint,
+      prompt: formatWebStudioPrompt(prepared.systemPrompt, prepared.userPrompt),
+      targetReviewPhrases: prepared.targetPhrases,
+      nextChapterNumber: prepared.nextChapterNumber
+    };
+  }
+
+  async importWebResponse(input: StudioWebImportInput): Promise<StudioWebImportResponse> {
+    const { task, rawResponse } = input;
+
+    if (task.kind === 'article') {
+      const prepared = this.prepareArticlePrompt(task.params);
+      const created = await this.persistArticleFromRaw(task.params, rawResponse, prepared);
+      return {
+        kind: 'article',
+        book: created.book,
+        chapterIndex: 0,
+        usedReviewPhrases: created.usedReviewPhrases
+      };
+    }
+
+    if (task.kind === 'novel_create') {
+      const prepared = this.prepareNovelCreatePrompt(task.params);
+      const created = await this.persistNovelCreateFromRaw(task.params, rawResponse, prepared);
+      return {
+        kind: 'novel_create',
+        book: created.book,
+        chapterIndex: 0,
+        usedReviewPhrases: created.usedReviewPhrases
+      };
+    }
+
+    if (this.continuingBooks.has(task.bookId)) {
+      throw new Error('当前小说正在生成下一章，请等待完成后再试');
+    }
+    this.continuingBooks.add(task.bookId);
+
+    try {
+      const prepared = this.prepareNovelContinuePrompt(task.bookId, task.params);
+      const created = await this.persistNovelContinueFromRaw(
+        task.bookId,
+        task.params,
+        rawResponse,
+        prepared
+      );
+      return {
+        kind: 'novel_continue',
+        book: created.book,
+        chapterIndex: created.newChapterIndex,
+        usedReviewPhrases: created.usedReviewPhrases
+      };
+    } finally {
+      this.continuingBooks.delete(task.bookId);
+    }
   }
 
   listCreations(): BookDetail[] {

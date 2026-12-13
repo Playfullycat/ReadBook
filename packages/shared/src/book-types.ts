@@ -85,7 +85,7 @@ export interface ImportBookResult {
 }
 
 const NO_SPACE_BEFORE = /^[,.;:!?%)\]}”’»…]+$/;
-const NO_SPACE_AFTER = /^[([{"“‘«$£€#]+$/;
+const NO_SPACE_AFTER = /^[([{“‘«$£€#]+$/;
 
 /**
  * Determines whether a space should be rendered between two adjacent English tokens.
@@ -95,6 +95,7 @@ export function needsSpaceBetweenTokens(prevToken: string, nextToken: string): b
   if (NO_SPACE_BEFORE.test(nextToken)) return false;
   if (NO_SPACE_AFTER.test(prevToken)) return false;
   if (prevToken === '—' || nextToken === '—') return false;
+  if (nextToken.startsWith("'") && nextToken.length > 1) return false;
   return true;
 }
 
@@ -103,12 +104,32 @@ export function needsSpaceBetweenTokens(prevToken: string, nextToken: string): b
  */
 export function joinTokens(tokens: string[]): string {
   let out = '';
+  let inStraightDoubleQuote = false;
+  let justOpenedQuote = false;
+
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
-    if (i > 0 && needsSpaceBetweenTokens(tokens[i - 1], token)) {
+    if (token === '"') {
+      if (!inStraightDoubleQuote) {
+        if (i > 0 && !justOpenedQuote && !NO_SPACE_AFTER.test(tokens[i - 1]) && tokens[i - 1] !== '—') {
+          out += ' ';
+        }
+        out += '"';
+        inStraightDoubleQuote = true;
+        justOpenedQuote = true;
+      } else {
+        out += '"';
+        inStraightDoubleQuote = false;
+        justOpenedQuote = false;
+      }
+      continue;
+    }
+
+    if (i > 0 && !justOpenedQuote && needsSpaceBetweenTokens(tokens[i - 1], token)) {
       out += ' ';
     }
     out += token;
+    justOpenedQuote = false;
   }
   return out;
 }

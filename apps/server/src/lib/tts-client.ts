@@ -7,9 +7,11 @@ import type {
   TtsProvider,
   TtsResponseFormat
 } from '@readbook/shared';
+import { safeOutboundFetch } from './url-guard.js';
 
 export const FISH_AUDIO_API_BASE = 'https://api.fish.audio';
 const FISH_AUDIO_ASSET_BASE = 'https://public-platform.r2.fish.audio';
+const MAX_TTS_AUDIO_BYTES = 20 * 1024 * 1024;
 
 export interface TtsSynthesizeOptions {
   provider: Exclude<TtsProvider, 'browser'>;
@@ -28,6 +30,7 @@ export interface TtsSynthesizeOptions {
   customBodyTemplate?: string;
   fishLatency?: TtsFishLatency;
   timeoutMs?: number;
+  allowPrivateNetwork?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -42,6 +45,12 @@ export function buildOpenAiSpeechUrl(baseUrl: string): string {
   if (/\/audio\/speech$/i.test(cleaned)) {
     return cleaned;
   }
+  try {
+    const u = new URL(cleaned);
+    if (!u.pathname || u.pathname === '/') {
+      return `${cleaned}/v1/audio/speech`;
+    }
+  } catch {}
   return `${cleaned}/audio/speech`;
 }
 
@@ -290,12 +299,17 @@ export async function synthesizeSpeech(
       }
     }
 
-    const response = await fetchFn(endpoint, {
-      method,
-      headers,
-      body,
-      signal: controller.signal
-    });
+    const response = await safeOutboundFetch(
+      fetchFn,
+      endpoint,
+      {
+        method,
+        headers,
+        body,
+        signal: controller.signal
+      },
+      { allowPrivateNetwork: options.allowPrivateNetwork ?? true }
+    );
 
     const latencyMs = Date.now() - startedAt;
     const rawContentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
@@ -312,8 +326,17 @@ export async function synthesizeSpeech(
       throw new Error(`HTTP ${response.status}: ${detail}`);
     }
 
+    const contentLength = Number(response.headers.get('content-length') || 0);
+    if (contentLength > MAX_TTS_AUDIO_BYTES) {
+      throw new Error('TTS 接口返回的音频体积超出 20MB 安全上限');
+    }
+
     const arrayBuf = await response.arrayBuffer();
     const audioBuf = Buffer.from(arrayBuf);
+
+    if (audioBuf.byteLength > MAX_TTS_AUDIO_BYTES) {
+      throw new Error('TTS 接口返回的音频体积超出 20MB 安全上限');
+    }
 
     if (audioBuf.byteLength === 0) {
       throw new Error('TTS 接口返回的音频数据为空');
@@ -332,10 +355,7 @@ export async function synthesizeSpeech(
       throw new Error(`TTS 接口返回了非音频内容 (${rawContentType}): ${extractErrorDetail(asText)}`);
     }
 
-    const contentType =
-      rawContentType && rawContentType !== 'application/octet-stream'
-        ? rawContentType
-        : fallbackMime;
+    const contentType = rawContentType.startsWith('audio/') ? rawContentType : fallbackMime;
 
     return {
       audio: audioBuf,

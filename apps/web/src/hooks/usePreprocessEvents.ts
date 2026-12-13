@@ -1,16 +1,15 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { PreprocessJobSummary, PreprocessSseEvent } from '@readbook/shared';
+import { api } from '../lib/api';
 
-/**
- * Subscribes to /api/preprocess/events over SSE and keeps TanStack Query caches
- * (jobs, books, active chapter) synchronized in real time.
- */
 export function usePreprocessEvents(enabled = true) {
   const queryClient = useQueryClient();
+  const receivedInitialSnapshotRef = useRef(false);
 
   useEffect(() => {
     if (!enabled || typeof EventSource === 'undefined') return;
+    receivedInitialSnapshotRef.current = false;
 
     const es = new EventSource('/api/preprocess/events', { withCredentials: true });
 
@@ -22,6 +21,10 @@ export function usePreprocessEvents(enabled = true) {
           queryClient.setQueryData<{ jobs: PreprocessJobSummary[] }>(['preprocess-jobs'], {
             jobs: data.jobs
           });
+          if (receivedInitialSnapshotRef.current) {
+            queryClient.invalidateQueries({ queryKey: ['books'] });
+          }
+          receivedInitialSnapshotRef.current = true;
           return;
         }
 
@@ -57,9 +60,16 @@ export function usePreprocessEvents(enabled = true) {
             });
           }
         }
-      } catch {
-        // Ignore malformed SSE packets
-      }
+      } catch {}
+    };
+
+    es.onerror = () => {
+      void api.getAuthStatus().then((status) => {
+        if (status.passwordEnabled && !status.authenticated) {
+          es.close();
+          queryClient.setQueryData(['auth-status'], status);
+        }
+      }).catch(() => undefined);
     };
 
     return () => {

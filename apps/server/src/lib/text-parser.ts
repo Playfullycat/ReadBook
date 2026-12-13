@@ -73,7 +73,7 @@ const CHAPTER_HEADING_PATTERNS = [
 ];
 
 const TOKEN_REGEX =
-  /(?:\b[A-Za-z]\.){2,}|(?:\$|\£|\€)?\d+(?:[.,]\d+)*%?|'[A-Za-z]+|[A-Za-z]+(?:['’\-][A-Za-z]+)*|\.\.\.|…|—|--|[^\sA-Za-z0-9]/g;
+  /(?:\b[\p{L}]\.){2,}|(?:\$|£|€)?\d+(?:[.,]\d+)*(?:%|st|nd|rd|th|s)?|'[\p{L}\p{N}]+|[\p{L}\p{N}]+(?:['’\-][\p{L}\p{N}]+)*|\.\.\.|…|—|--|[^\s\p{L}\p{N}]/gu;
 
 export function normalizeText(raw: string): string {
   return raw
@@ -85,7 +85,7 @@ export function normalizeText(raw: string): string {
 }
 
 export function countWords(text: string): number {
-  const matches = text.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g);
+  const matches = text.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu);
   return matches ? matches.length : 0;
 }
 
@@ -170,9 +170,10 @@ export function splitSentences(paragraph: string): string[] {
         }
 
         // For ellipsis followed by lowercase letter, keep in same sentence
-        if (!atEnd && (ch === '…' || endPunct > i) && ch === '.') {
+        const isEllipsis = ch === '…' || (ch === '.' && endPunct > i);
+        if (!atEnd && isEllipsis) {
           const rest = clean.slice(nextIdx).trimStart();
-          if (rest && /^[a-z]/.test(rest)) {
+          if (rest && /^\p{Ll}/u.test(rest)) {
             i = endPos + 1;
             continue;
           }
@@ -221,6 +222,7 @@ export function buildChapterSentences(paragraphs: string[]): ParsedSentence[] {
 
 function cleanMarkdownLine(text: string): string {
   return text
+    .replace(/^#{1,6}\s+/, '')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
@@ -233,8 +235,12 @@ function cleanMarkdownLine(text: string): string {
 }
 
 export function splitParagraphs(raw: string, isMarkdown = false): string[] {
-  const normalized = normalizeText(raw);
+  let normalized = normalizeText(raw);
   if (!normalized) return [];
+  if (isMarkdown) {
+    normalized = normalized.replace(/^```[\s\S]*?^```/gm, '').trim();
+    if (!normalized) return [];
+  }
 
   // Prefer double-newline paragraph breaks; if text has no double newlines, split by single line
   const rawBlocks = normalized.includes('\n\n')

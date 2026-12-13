@@ -47,9 +47,14 @@ export function evaluateChunkSplits(params: {
   const userSet = new Set(userSplits);
   const aiSet = new Set(aiSplits);
 
-  // Combine stored phrases + local phrase fallback so phrase integrity check is rock-solid
-  const combinedPhrases =
-    params.phrases.length > 0 ? params.phrases : detectLocalPhrasesInTokens(params.tokens);
+  const localDetected = detectLocalPhrasesInTokens(params.tokens);
+  const combinedPhrases: SentencePhrase[] = [...params.phrases];
+  for (const lp of localDetected) {
+    const overlaps = combinedPhrases.some((p) => !(lp.end < p.start || lp.start > p.end));
+    if (!overlaps) {
+      combinedPhrases.push(lp);
+    }
+  }
 
   const brokenPhrases: BrokenPhraseWarning[] = [];
   const brokenBoundaryMap = new Map<number, SentencePhrase>();
@@ -95,10 +100,11 @@ export function evaluateChunkSplits(params: {
     }
   }
 
-  // Score calculation: F1 similarity with AI splits minus penalty for breaking tight phrases
   let baseScore = 85;
   if (aiSplits.length === 0 && userSplits.length === 0) {
     baseScore = 100;
+  } else if (aiSplits.length === 0 && userSplits.length > 0) {
+    baseScore = Math.max(30, 92 - userSplits.length * 14);
   } else if (aiSplits.length > 0 && userSplits.length === 0) {
     baseScore = 40;
   } else if (aiSplits.length > 0) {

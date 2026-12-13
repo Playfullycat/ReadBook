@@ -1,11 +1,13 @@
 import { Hono } from 'hono';
-import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
+import { getCookie } from 'hono/cookie';
 import { loginRequestSchema, type AuthStatusResponse } from '@readbook/shared';
 import type { ServerConfig } from '../config.js';
 import type { SettingsService } from '../services/settings.service.js';
 import {
+  clearSessionCookie,
   createSessionToken,
   SESSION_COOKIE_NAME,
+  setSessionCookie,
   verifySessionToken
 } from '../lib/auth.js';
 
@@ -44,23 +46,18 @@ export function createAuthRoutes(
       return c.json({ ok: true, authenticated: true });
     }
 
-    if (!settingsService.verifyAccessPassword(parsed.data.password)) {
+    if (!(await settingsService.verifyAccessPasswordAsync(parsed.data.password))) {
       return c.json({ error: '访问密码错误' }, 401);
     }
 
     const token = createSessionToken(config.appSecret, auth.verifier);
-    setCookie(c, SESSION_COOKIE_NAME, token, {
-      httpOnly: true,
-      sameSite: 'Lax',
-      path: '/',
-      maxAge: 60 * 60 * 24 * 14
-    });
+    setSessionCookie(c, token, config);
 
     return c.json({ ok: true, authenticated: true });
   });
 
   app.post('/logout', (c) => {
-    deleteCookie(c, SESSION_COOKIE_NAME, { path: '/' });
+    clearSessionCookie(c, config);
     return c.json({ ok: true });
   });
 

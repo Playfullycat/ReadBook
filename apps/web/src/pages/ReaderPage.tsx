@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   DEFAULT_READER_SETTINGS,
@@ -7,6 +7,7 @@ import {
   TTS_ACCENT_OPTIONS,
   TTS_VOICE_CATALOG,
   needsSpaceBetweenTokens,
+  type ActivePreprocessMode,
   type ReaderSettings,
   type ReaderTheme,
   type SentenceChunk,
@@ -54,8 +55,13 @@ import { PhrasePopover, type ActiveLookupTarget } from '../components/PhrasePopo
 import { SentenceDrawer } from '../components/SentenceDrawer';
 import { ManualChunkEditor } from '../components/ManualChunkEditor';
 import { ChunkWorkoutModal } from '../components/ChunkWorkoutModal';
+import { WebAiBridgeModal, type WebAiBridgeTarget } from '../components/WebAiBridgeModal';
 
 type ReadingVisualMode = 'plain' | 'chunks' | 'gloss';
+
+function isPunctuationToken(token: string): boolean {
+  return /^[\p{P}\p{S}]+$/u.test(token);
+}
 
 function renderChunkDelimiter(style: ReaderSettings['chunkDelimiterStyle']) {
   if (style === 'slash') {
@@ -94,6 +100,7 @@ interface CustomSelectionHint {
 export function ReaderPage() {
   const { bookId = '', chapterIndex: chapterParam = '0' } = useParams();
   const chapterIndex = Math.max(0, Number.parseInt(chapterParam, 10) || 0);
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { setTheme } = useThemeStore();
@@ -102,11 +109,13 @@ export function ReaderPage() {
   const [tocOpen, setTocOpen] = useState(false);
   const [typoOpen, setTypoOpen] = useState(false);
   const [ppMenuOpen, setPpMenuOpen] = useState(false);
+  const [ppError, setPpError] = useState<string | null>(null);
+  const [lastPpMode, setLastPpMode] = useState<ActivePreprocessMode>('standard');
+  const [webAiTarget, setWebAiTarget] = useState<WebAiBridgeTarget | null>(null);
   const [reader, setReader] = useState<ReaderSettings>(DEFAULT_READER_SETTINGS);
   const [ttsDraft, setTtsDraft] = useState<TtsSettingsPublic>(DEFAULT_TTS_SETTINGS);
   const tts = useTtsPlayer();
 
-  // Stage 4 interactive reading states
   const [lookupTarget, setLookupTarget] = useState<ActiveLookupTarget | null>(null);
   const [drawerSentenceId, setDrawerSentenceId] = useState<string | null>(null);
   const [chunkEditMode, setChunkEditMode] = useState(false);
@@ -114,13 +123,11 @@ export function ReaderPage() {
   const [hoveredPhraseKey, setHoveredPhraseKey] = useState<string | null>(null);
   const [customSelHint, setCustomSelHint] = useState<CustomSelectionHint | null>(null);
 
-  // Stage 5 Pre-reading optional workout state
   const [warmupPlan, setWarmupPlan] = useState<WorkoutPlan | null>(null);
   const [warmupDuration, setWarmupDuration] = useState<2 | 3 | 5>(3);
   const [warmupBannerDismissed, setWarmupBannerDismissed] = useState(false);
   const [warmupError, setWarmupError] = useState<string | null>(null);
 
-  // Stage 6 In-reader novel continuation state
   const [nextDirectionHint, setNextDirectionHint] = useState('');
   const [continueError, setContinueError] = useState<string | null>(null);
 
@@ -164,8 +171,10 @@ export function ReaderPage() {
 
   const saveReaderMutation = useMutation({
     mutationFn: api.updateReaderSettings,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['settings'] });
+    onSuccess: (saved) => {
+      queryClient.setQueryData<typeof settingsQuery.data>(['settings'], (prev) =>
+        prev ? { ...prev, reader: saved } : prev
+      );
     }
   });
 
@@ -177,7 +186,7 @@ export function ReaderPage() {
   });
 
   const startChapterPreprocessMutation = useMutation({
-    mutationFn: (mode: 'light' | 'standard' | 'deep') =>
+    mutationFn: (mode: ActivePreprocessMode) =>
       api.startPreprocessJob({
         bookId,
         mode,
@@ -185,9 +194,17 @@ export function ReaderPage() {
         chapterIndices: [chapterIndex],
         firstN: 1
       }),
+    onMutate: (mode) => {
+      setLastPpMode(mode);
+      setPpError(null);
+    },
     onSuccess: () => {
+      setPpError(null);
       setPpMenuOpen(false);
       queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] });
+    },
+    onError: (err) => {
+      setPpError(err instanceof Error ? err.message : '启动本章预处理失败');
     }
   });
 
@@ -231,14 +248,22 @@ export function ReaderPage() {
   });
 
   useEffect(() => {
-    if (settingsQuery.data?.reader) {
+    if (
+      settingsQuery.data?.reader &&
+      readerSaveTimerRef.current === null &&
+      !saveReaderMutation.isPending
+    ) {
       setReader(settingsQuery.data.reader);
       setTheme(settingsQuery.data.reader.theme);
     }
-    if (settingsQuery.data?.tts) {
+    if (
+      settingsQuery.data?.tts &&
+      ttsSaveTimerRef.current === null &&
+      !saveTtsMutation.isPending
+    ) {
       setTtsDraft(settingsQuery.data.tts);
     }
-  }, [settingsQuery.data, setTheme]);
+  }, [settingsQuery.data, setTheme, saveReaderMutation.isPending, saveTtsMutation.isPending]);
 
   const ttsDraftRef = useRef<TtsSettingsPublic>(ttsDraft);
   ttsDraftRef.current = ttsDraft;
@@ -248,16 +273,16 @@ export function ReaderPage() {
       const next = { ...ttsDraftRef.current, ...patch };
       ttsDraftRef.current = next;
       setTtsDraft(next);
-      // Apply new speed / voice to the remaining sentences of an active read-aloud session
       ttsPlayer.updateQueueSettings(next);
       if (ttsSaveTimerRef.current) {
         window.clearTimeout(ttsSaveTimerRef.current);
       }
       ttsSaveTimerRef.current = window.setTimeout(() => {
+        ttsSaveTimerRef.current = null;
         saveTtsMutation.mutate(ttsSettingsToUpdatePayload(next));
       }, 500);
     },
-    [saveTtsMutation]
+    [saveTtsMutation.mutate]
   );
 
   const visualMode: ReadingVisualMode = !reader.showChunkDelimiters
@@ -271,7 +296,6 @@ export function ReaderPage() {
 
   const updateReaderPref = useCallback(
     (patch: Partial<ReaderSettings>) => {
-      // Side effects (theme store, debounced save) must not run inside a state updater
       const next = { ...readerRef.current, ...patch };
       readerRef.current = next;
       setReader(next);
@@ -282,13 +306,13 @@ export function ReaderPage() {
         window.clearTimeout(readerSaveTimerRef.current);
       }
       readerSaveTimerRef.current = window.setTimeout(() => {
+        readerSaveTimerRef.current = null;
         saveReaderMutation.mutate(next);
       }, 450);
     },
-    [saveReaderMutation, setTheme]
+    [saveReaderMutation.mutate, setTheme]
   );
 
-  // Escape closes any open reader popover / menu
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
@@ -310,6 +334,9 @@ export function ReaderPage() {
     }
   };
 
+  const pendingProgressRef = useRef<{ bookId: string; chapterIndex: number; paraIdx: number } | null>(null);
+  const isRestoringScrollRef = useRef(false);
+
   const persistProgress = useCallback(
     (paraIdx: number) => {
       if (!bookId) return;
@@ -326,8 +353,11 @@ export function ReaderPage() {
         window.clearTimeout(saveTimerRef.current);
       }
 
+      pendingProgressRef.current = { bookId, chapterIndex, paraIdx };
       setSaveState('saving');
       saveTimerRef.current = window.setTimeout(async () => {
+        saveTimerRef.current = null;
+        pendingProgressRef.current = null;
         try {
           await api.saveReadingProgress(bookId, chapterIndex, paraIdx);
           lastSavedRef.current = { key: chapterKey, para: paraIdx };
@@ -349,9 +379,23 @@ export function ReaderPage() {
     setWarmupPlan(null);
     setWarmupBannerDismissed(false);
     setWarmupError(null);
+    setPpError(null);
     setRestoredNotice(null);
-    paragraphRefs.current.clear();
     tts.stop();
+
+    return () => {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const pending = pendingProgressRef.current;
+      if (pending) {
+        pendingProgressRef.current = null;
+        void api
+          .saveReadingProgress(pending.bookId, pending.chapterIndex, pending.paraIdx)
+          .catch(() => undefined);
+      }
+    };
   }, [bookId, chapterIndex, tts.stop]);
 
   useEffect(() => {
@@ -365,13 +409,17 @@ export function ReaderPage() {
     setCurrentParagraph(savedPara);
 
     if (savedPara > 0) {
+      isRestoringScrollRef.current = true;
       window.requestAnimationFrame(() => {
         const el = paragraphRefs.current.get(savedPara);
         if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.scrollIntoView({ behavior: 'instant' as ScrollBehavior, block: 'center' });
           setRestoredNotice(`已恢复至上次阅读位置（第 ${savedPara + 1} 段）`);
           window.setTimeout(() => setRestoredNotice(null), 3200);
         }
+        window.setTimeout(() => {
+          isRestoringScrollRef.current = false;
+        }, 120);
       });
     } else {
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
@@ -385,6 +433,7 @@ export function ReaderPage() {
 
     const observer = new IntersectionObserver(
       (entries) => {
+        if (isRestoringScrollRef.current) return;
         const visible = entries
           .filter((e) => e.isIntersecting)
           .map((e) => Number(e.target.getAttribute('data-paragraph-index')))
@@ -405,13 +454,22 @@ export function ReaderPage() {
 
     paragraphRefs.current.forEach((el) => observer.observe(el));
     return () => observer.disconnect();
-  }, [chapterQuery.data, persistProgress]);
+  }, [bookId, chapterIndex, chapterQuery.data, persistProgress]);
 
   useEffect(() => {
     return () => {
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      if (readerSaveTimerRef.current) window.clearTimeout(readerSaveTimerRef.current);
-      if (ttsSaveTimerRef.current) window.clearTimeout(ttsSaveTimerRef.current);
+      if (readerSaveTimerRef.current) {
+        window.clearTimeout(readerSaveTimerRef.current);
+        readerSaveTimerRef.current = null;
+        void api.updateReaderSettings(readerRef.current).catch(() => undefined);
+      }
+      if (ttsSaveTimerRef.current) {
+        window.clearTimeout(ttsSaveTimerRef.current);
+        ttsSaveTimerRef.current = null;
+        void api
+          .updateTtsSettings(ttsSettingsToUpdatePayload(ttsDraftRef.current))
+          .catch(() => undefined);
+      }
       tts.stop();
     };
   }, [tts.stop]);
@@ -421,6 +479,29 @@ export function ReaderPage() {
     queryClient.invalidateQueries({ queryKey: ['book', bookId] });
     queryClient.invalidateQueries({ queryKey: ['books'] });
   }, [queryClient, bookId, chapterIndex]);
+
+  const openChapterWebAi = useCallback(
+    (initialMode: ActivePreprocessMode = 'standard') => {
+      setPpMenuOpen(false);
+      setPpError(null);
+      setWebAiTarget({
+        type: 'chapter_preprocess',
+        bookId,
+        chapterIndex,
+        initialMode,
+        onImported: refreshChapter
+      });
+    },
+    [bookId, chapterIndex, refreshChapter]
+  );
+
+  useEffect(() => {
+    if (!chapterQuery.data || searchParams.get('webAi') !== '1') return;
+    openChapterWebAi('standard');
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('webAi');
+    setSearchParams(nextParams, { replace: true });
+  }, [chapterQuery.data, searchParams, setSearchParams, openChapterWebAi]);
 
   const sentenceById = useMemo(() => {
     const map = new Map<string, SentenceRecord>();
@@ -466,7 +547,6 @@ export function ReaderPage() {
     [tts.speak]
   );
 
-  // Continuous chapter read-aloud (sentence-by-sentence with highlight)
   const chapterSentences = useMemo(() => {
     const list: Array<{ id: string; text: string; paragraphIndex: number }> = [];
     for (const para of chapterQuery.data?.paragraphs ?? []) {
@@ -502,7 +582,6 @@ export function ReaderPage() {
     [chapterSentences, currentParagraph, chapterQuery.data, tts.playQueue]
   );
 
-  // Keep the sentence being read in view
   useEffect(() => {
     if (!isReadingAloud || !readingSentenceId) return;
     const el = document.querySelector<HTMLElement>(`[data-sent-wrap="${readingSentenceId}"]`);
@@ -513,7 +592,6 @@ export function ReaderPage() {
     }
   }, [isReadingAloud, readingSentenceId]);
 
-  // Detect custom multi-word drag selection inside a sentence
   const handleArticleMouseUp = useCallback(() => {
     if (chunkEditMode) return;
     const sel = window.getSelection();
@@ -591,8 +669,7 @@ export function ReaderPage() {
     }
 
     const token = sentence.tokens[tokenIdx] ?? '';
-    // Ignore clicks on standalone punctuation
-    if (/^[\p{P}\p{S}]+$/u.test(token)) {
+    if (isPunctuationToken(token)) {
       return;
     }
 
@@ -677,10 +754,8 @@ export function ReaderPage() {
           lookupTarget.tokenIndex === i);
 
       const spaceBefore = i > start && needsSpaceBetweenTokens(sentence.tokens[i - 1], token);
-      const isPunct = /^[\p{P}\p{S}]+$/u.test(token);
+      const isPunct = isPunctuationToken(token);
 
-      // Render multi-word phrases as one continuous highlight: the gap between two
-      // words of the same phrase shares the phrase background + underline.
       const joinsPrev = Boolean(phrase && i > phrase.start && i > start);
       const joinsNext = Boolean(phrase && i < phrase.end && i < end);
       const tokenBg = isActiveLookup
@@ -746,7 +821,6 @@ export function ReaderPage() {
         setPpMenuOpen(false);
       }}
     >
-      {/* Sticky Top Reader Bar */}
       <header
         className="sticky top-0 z-30 border-b backdrop-blur-md"
         style={{
@@ -787,9 +861,7 @@ export function ReaderPage() {
             </div>
           </div>
 
-          {/* Center / Right Controls */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {/* Visual Mode Segmented Control: 原文 / 意群 / 顺译 */}
             <div
               className="inline-flex p-0.5 rounded-lg border text-[11px] font-medium"
               style={{
@@ -824,7 +896,6 @@ export function ReaderPage() {
               ))}
             </div>
 
-            {/* Pre-Reading Warm-up Manual Trigger */}
             <button
               type="button"
               disabled={loadWarmupMutation.isPending}
@@ -845,7 +916,6 @@ export function ReaderPage() {
               <span className="hidden lg:inline">读前热身</span>
             </button>
 
-            {/* Continuous Read-Aloud Toggle */}
             <button
               type="button"
               onClick={() => (isReadingAloud ? tts.stop() : startReadAloud())}
@@ -865,7 +935,6 @@ export function ReaderPage() {
               <span className="hidden sm:inline">{isReadingAloud ? '停止朗读' : '朗读'}</span>
             </button>
 
-            {/* Manual Chunking Mode Toggle */}
             <button
               type="button"
               onClick={() => {
@@ -877,7 +946,7 @@ export function ReaderPage() {
                   return next;
                 });
               }}
-              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
               style={{
                 borderColor: chunkEditMode ? 'var(--accent-primary)' : 'var(--border-subtle)',
                 backgroundColor: chunkEditMode ? 'var(--accent-primary)' : 'var(--bg-surface)',
@@ -889,7 +958,6 @@ export function ReaderPage() {
               <span className="hidden sm:inline">{chunkEditMode ? '退出划分' : '划分意群'}</span>
             </button>
 
-            {/* Chapter Preprocess Trigger / Live Progress */}
             <div className="relative">
               {activeBookJob ? (
                 <div
@@ -938,7 +1006,7 @@ export function ReaderPage() {
 
               {ppMenuOpen && (
                 <div
-                  className="surface-card rounded-2xl p-4 w-64 shadow-xl absolute right-0 top-11 z-40 space-y-2.5"
+                  className="surface-card rounded-2xl p-4 w-72 shadow-xl absolute right-0 top-11 z-40 space-y-2.5"
                   onClick={(e) => e.stopPropagation()}
                 >
                   <div className="flex items-center justify-between">
@@ -954,6 +1022,22 @@ export function ReaderPage() {
                   <p className="text-[11px] text-muted m-0 leading-relaxed">
                     预处理完成后，点击任意单词将 0ms 自动命中整体词组并秒开释义。
                   </p>
+                  {ppError && (
+                    <div className="rounded-xl p-2.5 border border-red-500/30 bg-red-500/10 space-y-2 text-xs">
+                      <div className="text-red-600 flex items-start gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span className="leading-snug break-words">{ppError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openChapterWebAi(lastPpMode)}
+                        className="btn-secondary w-full py-1.5 px-2.5 text-[11px]"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                        <span>改用网页 AI 免 Key 协作</span>
+                      </button>
+                    </div>
+                  )}
                   {(
                     [
                       { id: 'light', label: '轻量级（最快）', desc: '意群分隔 + 词组识别 + 顺译' },
@@ -976,11 +1060,36 @@ export function ReaderPage() {
                       <div className="text-[11px] text-muted">{opt.desc}</div>
                     </button>
                   ))}
+
+                  <div
+                    className="pt-2.5 border-t"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => openChapterWebAi('standard')}
+                      className="w-full text-left rounded-xl p-2.5 border cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-primary)'
+                      }}
+                    >
+                      <div
+                        className="text-xs font-bold flex items-center gap-1.5"
+                        style={{ color: 'var(--accent-primary)' }}
+                      >
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                        <span>网页 AI 协作（免 Key 复制回填）</span>
+                      </div>
+                      <div className="text-[11px] text-secondary mt-0.5 leading-snug">
+                        复制提示词去 Gemini / ChatGPT，粘贴结果即刻生效
+                      </div>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
 
-            {/* Typography Button */}
             <div className="relative">
               <button
                 type="button"
@@ -1242,21 +1351,34 @@ export function ReaderPage() {
         </div>
       </header>
 
-      {/* Manual Chunking Mode Banner */}
       {chunkEditMode && (
         <div
-          className="border-b px-4 py-2 text-center text-xs font-medium"
+          className="border-b px-4 py-2 text-xs font-medium flex flex-wrap items-center justify-center gap-3"
           style={{
             backgroundColor: 'var(--accent-soft)',
             borderColor: 'var(--border-subtle)',
             color: 'var(--accent-primary)'
           }}
         >
-          已进入「手动划分意群模式」：点击正文中的任意句子即可展开词间分隔编辑器，自由划出你的意群并请 AI 点评！
+          <span>已进入「手动划分意群模式」：点击正文中的任意句子即可展开词间分隔编辑器，自由划出你的意群并请 AI 点评！</span>
+          <button
+            type="button"
+            onClick={() => {
+              setChunkEditMode(false);
+              setEditingSentenceId(null);
+            }}
+            className="px-2.5 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--accent-primary)',
+              color: 'var(--accent-primary)'
+            }}
+          >
+            退出划分
+          </button>
         </div>
       )}
 
-      {/* Restored Progress Toast */}
       {restoredNotice && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none">
           <div
@@ -1273,12 +1395,10 @@ export function ReaderPage() {
         </div>
       )}
 
-      {/* Main Reading Canvas */}
       <main
         className="flex-1 w-full mx-auto px-5 sm:px-8 py-10 sm:py-14"
         style={{ maxWidth: `${reader.maxWidth}px` }}
       >
-        {/* Chapter Title Header */}
         <div
           className="mb-10 pb-6 border-b space-y-2"
           style={{ borderColor: 'var(--border-subtle)' }}
@@ -1304,7 +1424,6 @@ export function ReaderPage() {
           </div>
         </div>
 
-        {/* Optional Pre-Reading Chunk Warm-up Banner */}
         {reader.promptPreReadingWorkout &&
           !chapter.preReadingDone &&
           !warmupBannerDismissed && (
@@ -1411,8 +1530,8 @@ export function ReaderPage() {
             </div>
           )}
 
-        {/* Paragraphs & Interactive Sentences */}
         <article
+          key={`${bookId}:${chapterIndex}`}
           onMouseUp={handleArticleMouseUp}
           className={`${fontClass} space-y-7`}
           style={{
@@ -1536,7 +1655,6 @@ export function ReaderPage() {
                       <span>{renderTokensSpan(sent, 0, sent.tokens.length - 1)}</span>
                     )}
 
-                    {/* Subtle inline Sentence Speak & Analysis buttons on hover */}
                     {!chunkEditMode && (
                       <span className="inline-flex items-center align-middle ml-1 gap-0.5 font-sans">
                         {(() => {
@@ -1615,7 +1733,6 @@ export function ReaderPage() {
           ))}
         </article>
 
-        {/* Serialized AI Novel Next-Chapter Continuation Card (at end of latest chapter) */}
         {!hasNext &&
           bookQuery.data?.sourceType === 'ai_novel' &&
           bookQuery.data?.storyBible && (
@@ -1685,31 +1802,62 @@ export function ReaderPage() {
                   placeholder="留空按大纲自然展开，或写下你想看到的剧情转折..."
                   className="input-editorial text-xs flex-1"
                 />
-                <button
-                  type="button"
-                  disabled={continueNovelMutation.isPending}
-                  onClick={() => continueNovelMutation.mutate()}
-                  className="btn-primary py-2 px-5 text-xs shrink-0"
-                >
-                  {continueNovelMutation.isPending ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>正在生成第 {book.totalChapters + 1} 章...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Wand2 className="w-4 h-4" />
-                      <span>AI 续写第 {book.totalChapters + 1} 章</span>
-                    </>
-                  )}
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={continueNovelMutation.isPending}
+                    onClick={() => continueNovelMutation.mutate()}
+                    className="btn-primary py-2 px-5 text-xs shrink-0"
+                  >
+                    {continueNovelMutation.isPending ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>正在生成第 {book.totalChapters + 1} 章...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Wand2 className="w-4 h-4" />
+                        <span>AI 续写第 {book.totalChapters + 1} 章</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={continueNovelMutation.isPending}
+                    onClick={() =>
+                      setWebAiTarget({
+                        type: 'studio',
+                        task: {
+                          kind: 'novel_continue',
+                          bookId,
+                          params: {
+                            directionHint: nextDirectionHint.trim(),
+                            annotateChunks: false
+                          }
+                        },
+                        onCompleted: (res) => {
+                          setWebAiTarget(null);
+                          setContinueError(null);
+                          setNextDirectionHint('');
+                          queryClient.invalidateQueries({ queryKey: ['book', bookId] });
+                          queryClient.invalidateQueries({ queryKey: ['books'] });
+                          queryClient.invalidateQueries({ queryKey: ['studio-creations'] });
+                          navigate(`/read/${bookId}/${res.chapterIndex}`);
+                        }
+                      })
+                    }
+                    className="btn-secondary py-2 px-4 text-xs shrink-0"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                    <span>网页 AI 免 Key 续写</span>
+                  </button>
+                </div>
               </div>
 
               {continueError && <div className="text-xs text-red-600">{continueError}</div>}
             </section>
           )}
 
-        {/* Bottom Chapter Navigation */}
         <nav
           className="mt-14 pt-8 border-t flex items-center justify-between gap-4"
           style={{ borderColor: 'var(--border-subtle)' }}
@@ -1744,7 +1892,6 @@ export function ReaderPage() {
         </nav>
       </main>
 
-      {/* Custom Multi-Word Selection Floating Pill */}
       {customSelHint && !lookupTarget && (
         <div
           className="fixed z-50"
@@ -1775,10 +1922,13 @@ export function ReaderPage() {
         </div>
       )}
 
-      {/* Phrase-First Interactive Popover */}
       {lookupTarget && (
         <PhrasePopover
-          target={lookupTarget}
+          key={`${lookupTarget.sentence.id}:${lookupTarget.tokenIndex}:${lookupTarget.spanStart ?? ''}:${lookupTarget.spanEnd ?? ''}`}
+          target={{
+            ...lookupTarget,
+            sentence: sentenceById.get(lookupTarget.sentence.id) ?? lookupTarget.sentence
+          }}
           bookId={bookId}
           chapterId={chapter.id}
           onSpeak={speakText}
@@ -1788,7 +1938,6 @@ export function ReaderPage() {
         />
       )}
 
-      {/* Sentence Deep Analysis Side Drawer */}
       {drawerSentence && (
         <SentenceDrawer
           sentence={drawerSentence}
@@ -1804,7 +1953,6 @@ export function ReaderPage() {
         />
       )}
 
-      {/* Pre-Reading Chunk Workout Modal */}
       {warmupPlan && (
         <ChunkWorkoutModal
           plan={warmupPlan}
@@ -1815,7 +1963,8 @@ export function ReaderPage() {
         />
       )}
 
-      {/* Read-aloud Mini Player */}
+      <WebAiBridgeModal target={webAiTarget} onClose={() => setWebAiTarget(null)} />
+
       {isReadingAloud && tts.state.queue && (
         <div
           className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(560px,calc(100vw-24px))] surface-card rounded-2xl shadow-2xl border px-3 py-2.5"
@@ -1883,8 +2032,17 @@ export function ReaderPage() {
 
             <select
               aria-label="朗读语速"
-              value={[0.75, 0.9, 1, 1.1, 1.25, 1.5].includes(Number(ttsDraft.speed.toFixed(2))) ? Number(ttsDraft.speed.toFixed(2)) : ''}
-              onChange={(e) => updateTtsPref({ speed: Number(e.target.value) })}
+              value={
+                [0.75, 0.9, 0.95, 1, 1.1, 1.25, 1.5].includes(Number(ttsDraft.speed.toFixed(2)))
+                  ? Number(ttsDraft.speed.toFixed(2))
+                  : Number(ttsDraft.speed.toFixed(2))
+              }
+              onChange={(e) => {
+                const nextSpeed = Number(e.target.value);
+                if (Number.isFinite(nextSpeed) && nextSpeed >= 0.5) {
+                  updateTtsPref({ speed: nextSpeed });
+                }
+              }}
               className="text-[11px] rounded-lg border px-1.5 py-1 cursor-pointer shrink-0"
               style={{
                 borderColor: 'var(--border-subtle)',
@@ -1893,10 +2051,10 @@ export function ReaderPage() {
               }}
               title="语速（从下一句生效）"
             >
-              {![0.75, 0.9, 1, 1.1, 1.25, 1.5].includes(Number(ttsDraft.speed.toFixed(2))) && (
-                <option value="">{ttsDraft.speed.toFixed(2)}x</option>
+              {![0.75, 0.9, 0.95, 1, 1.1, 1.25, 1.5].includes(Number(ttsDraft.speed.toFixed(2))) && (
+                <option value={Number(ttsDraft.speed.toFixed(2))}>{ttsDraft.speed.toFixed(2)}x</option>
               )}
-              {[0.75, 0.9, 1, 1.1, 1.25, 1.5].map((sp) => (
+              {[0.75, 0.9, 0.95, 1, 1.1, 1.25, 1.5].map((sp) => (
                 <option key={sp} value={sp}>
                   {sp}x
                 </option>
@@ -1926,7 +2084,6 @@ export function ReaderPage() {
         </div>
       )}
 
-      {/* Single-utterance status / notices (when not in continuous mode) */}
       {!isReadingAloud && (tts.state.status !== 'idle' || tts.state.notice || tts.state.error) && (
         <div
           className="fixed bottom-5 right-5 z-40 max-w-xs surface-card rounded-2xl px-3.5 py-2.5 shadow-xl border flex items-center gap-2.5 text-xs"
@@ -1986,7 +2143,6 @@ export function ReaderPage() {
         </div>
       )}
 
-      {/* TOC Drawer */}
       {tocOpen && (
         <div
           className="fixed inset-0 z-50 bg-black/45 flex"

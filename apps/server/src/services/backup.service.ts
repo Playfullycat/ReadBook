@@ -14,6 +14,7 @@ import type {
 } from '@readbook/shared';
 import type { DatabaseContext } from '../db/index.js';
 import type { ServerConfig } from '../config.js';
+import type { PreprocessService } from './preprocess.service.js';
 import { decryptSecret, encryptSecret } from '../lib/crypto.js';
 import {
   countBookFiles,
@@ -25,6 +26,7 @@ import {
   createWebDavAdapter,
   type RemoteStorageAdapter
 } from '../lib/remote-storage.js';
+import { isSameUrlOrigin, resolveContainedPath } from '../lib/url-guard.js';
 
 interface StoredBackupConfig {
   provider: 'none' | 'webdav' | 's3';
@@ -81,7 +83,8 @@ export class BackupService {
   constructor(
     private readonly dbCtx: DatabaseContext,
     private readonly config: ServerConfig,
-    private readonly fetchImpl?: typeof fetch
+    private readonly fetchImpl?: typeof fetch,
+    private readonly preprocessService?: PreprocessService
   ) {}
 
   private getRawSetting(key: string): { value: string; encrypted: number } | undefined {
@@ -259,19 +262,23 @@ export class BackupService {
           password: rt.webdavPassword,
           remotePath: rt.webdav.remotePath
         },
-        this.fetchImpl
+        this.fetchImpl,
+        this.config.allowPrivateNetworkUrls
       );
     }
     if (rt.provider === 's3') {
-      return createS3Adapter({
-        endpoint: rt.s3.endpoint,
-        region: rt.s3.region,
-        bucket: rt.s3.bucket,
-        prefix: rt.s3.prefix,
-        accessKeyId: rt.s3.accessKeyId,
-        secretAccessKey: rt.s3SecretAccessKey,
-        forcePathStyle: rt.s3.forcePathStyle
-      });
+      return createS3Adapter(
+        {
+          endpoint: rt.s3.endpoint,
+          region: rt.s3.region,
+          bucket: rt.s3.bucket,
+          prefix: rt.s3.prefix,
+          accessKeyId: rt.s3.accessKeyId,
+          secretAccessKey: rt.s3SecretAccessKey,
+          forcePathStyle: rt.s3.forcePathStyle
+        },
+        this.config.allowPrivateNetworkUrls
+      );
     }
     throw new Error('请先选择并配置 WebDAV 或 S3 兼容远程存储');
   }
@@ -368,6 +375,9 @@ export class BackupService {
     sha256: string;
     encrypted: boolean;
   }> {
+    if (this.isRestoring) {
+      throw new Error('系统正在执行备份恢复，请稍候再试');
+    }
     const archive = await createBackupArchive({
       dbCtx: this.dbCtx,
       config: this.config,
@@ -413,10 +423,8 @@ export class BackupService {
           ? decryptionPassword.trim()
           : rt.encryptionPassword;
 
-      // Step 1: Decrypt & rigorously validate BEFORE touching live database
       const extracted = await inspectAndExtractBackupArchive(rawBuffer, effectivePassword);
 
-      // Step 2: Create local safety rollback snapshot first
       fs.mkdirSync(this.config.backupsDir, { recursive: true });
       const rollbackArchive = await createBackupArchive({
         dbCtx: this.dbCtx,
@@ -427,54 +435,79 @@ export class BackupService {
       rollbackPath = path.join(this.config.backupsDir, rollbackFilename);
       fs.writeFileSync(rollbackPath, rollbackArchive.buffer);
 
-      // Step 3: Close live SQLite connection, remove WAL/SHM sidecars, replace DB & book files
+      const tempReplaceDb = `${this.config.dbPath}.restoring`;
+      const prevDbPath = `${this.config.dbPath}.prev`;
+      const stagingBooksDir = `${this.config.booksDir}.restoring`;
+      const prevBooksDir = `${this.config.booksDir}.prev`;
+
+      fs.rmSync(tempReplaceDb, { force: true });
+      fs.writeFileSync(tempReplaceDb, extracted.dbBuffer);
+
+      fs.rmSync(stagingBooksDir, { recursive: true, force: true });
+      fs.mkdirSync(stagingBooksDir, { recursive: true });
+      for (const file of extracted.bookFiles) {
+        const dest = resolveContainedPath(stagingBooksDir, ...file.relPath.split('/'));
+        if (!dest) continue;
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, file.data);
+      }
+
       this.stopScheduler();
+      if (this.preprocessService) {
+        await this.preprocessService.pauseAllAndDrain();
+      }
       this.dbCtx.close();
 
       try {
+        fs.rmSync(prevDbPath, { force: true });
+        if (fs.existsSync(this.config.dbPath)) {
+          fs.renameSync(this.config.dbPath, prevDbPath);
+        }
         for (const suffix of ['-wal', '-shm']) {
           const sidecar = `${this.config.dbPath}${suffix}`;
           if (fs.existsSync(sidecar)) {
             fs.rmSync(sidecar, { force: true });
           }
         }
+        fs.renameSync(tempReplaceDb, this.config.dbPath);
 
-        const tempReplace = `${this.config.dbPath}.restoring`;
-        fs.writeFileSync(tempReplace, extracted.dbBuffer);
-        fs.renameSync(tempReplace, this.config.dbPath);
-
-        // Replace books resource directory cleanly
-        const stagingBooksDir = `${this.config.booksDir}.restoring`;
-        fs.rmSync(stagingBooksDir, { recursive: true, force: true });
-        fs.mkdirSync(stagingBooksDir, { recursive: true });
-
-        for (const file of extracted.bookFiles) {
-          const dest = path.resolve(stagingBooksDir, ...file.relPath.split('/'));
-          if (!dest.startsWith(stagingBooksDir)) continue;
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, file.data);
+        fs.rmSync(prevBooksDir, { recursive: true, force: true });
+        if (fs.existsSync(this.config.booksDir)) {
+          fs.renameSync(this.config.booksDir, prevBooksDir);
         }
-
-        fs.rmSync(this.config.booksDir, { recursive: true, force: true });
         fs.renameSync(stagingBooksDir, this.config.booksDir);
 
-        // Step 4: Reopen DB (runs migrations idempotently if older schema was restored)
         this.dbCtx.reopen();
+        fs.rmSync(prevDbPath, { force: true });
+        fs.rmSync(prevBooksDir, { recursive: true, force: true });
       } catch (swapErr) {
-        // Attempt automatic rollback from safety snapshot
-        if (rollbackPath && fs.existsSync(rollbackPath)) {
-          try {
+        try {
+          for (const suffix of ['', '-wal', '-shm']) {
+            fs.rmSync(`${this.config.dbPath}${suffix}`, { force: true });
+          }
+          if (fs.existsSync(prevDbPath)) {
+            fs.renameSync(prevDbPath, this.config.dbPath);
+          } else if (rollbackPath && fs.existsSync(rollbackPath)) {
             const rb = await inspectAndExtractBackupArchive(fs.readFileSync(rollbackPath));
             fs.writeFileSync(this.config.dbPath, rb.dbBuffer);
-          } catch {
-            // Best effort
           }
+
+          if (fs.existsSync(prevBooksDir)) {
+            fs.rmSync(this.config.booksDir, { recursive: true, force: true });
+            fs.renameSync(prevBooksDir, this.config.booksDir);
+          }
+        } catch {
+          // Best effort rollback
+        } finally {
+          fs.rmSync(tempReplaceDb, { force: true });
+          fs.rmSync(stagingBooksDir, { recursive: true, force: true });
+          this.dbCtx.reopen();
         }
-        this.dbCtx.reopen();
         throw swapErr;
       }
 
       this.reloadScheduler();
+      this.preprocessService?.resumeInterruptedJobs();
 
       const booksCount = Number(
         (this.dbCtx.db.prepare('SELECT COUNT(*) AS cnt FROM books').get() as { cnt: number }).cnt
@@ -498,6 +531,37 @@ export class BackupService {
 
   async testRemoteConnection(draftInput?: BackupConfigUpdateInput): Promise<RemoteTestResult> {
     const saved = this.getRuntimeConfig();
+    if (draftInput) {
+      if (
+        draftInput.provider === 'webdav' &&
+        draftInput.webdav.url.trim() &&
+        !draftInput.webdav.password?.trim() &&
+        saved.webdavPassword.length > 0 &&
+        !isSameUrlOrigin(draftInput.webdav.url, saved.webdav.url)
+      ) {
+        return {
+          ok: false,
+          provider: 'webdav',
+          message: '更换 WebDAV 服务器地址测试时，请重新输入对应的应用密码（或先保存配置）'
+        };
+      }
+
+      const draftS3Endpoint = draftInput.s3.endpoint.trim() || 'https://s3.amazonaws.com';
+      const savedS3Endpoint = saved.s3.endpoint.trim() || 'https://s3.amazonaws.com';
+      if (
+        draftInput.provider === 's3' &&
+        !draftInput.s3.secretAccessKey?.trim() &&
+        saved.s3SecretAccessKey.length > 0 &&
+        !isSameUrlOrigin(draftS3Endpoint, savedS3Endpoint)
+      ) {
+        return {
+          ok: false,
+          provider: 's3',
+          message: '更换 S3 Endpoint 测试时，请重新输入对应的 Secret Access Key（或先保存配置）'
+        };
+      }
+    }
+
     const effective: BackupRuntimeConfig = draftInput
       ? {
           provider: draftInput.provider,
@@ -549,6 +613,9 @@ export class BackupService {
     record: BackupRecordItem;
     prunedCount: number;
   }> {
+    if (this.isRestoring) {
+      throw new Error('系统正在执行备份恢复，请稍候再试');
+    }
     const rt = this.getRuntimeConfig();
     if (rt.provider === 'none') {
       throw new Error('尚未启用远程备份存储，请先配置 WebDAV 或 S3');
@@ -568,7 +635,6 @@ export class BackupService {
     try {
       await adapter.upload(archive.filename, archive.buffer);
 
-      // Prune older remote backups beyond retentionCount
       let prunedCount = 0;
       try {
         const remoteFiles = await adapter.list();
@@ -579,8 +645,8 @@ export class BackupService {
             prunedCount++;
           }
         }
-      } catch {
-        // Retention pruning failure shouldn't mark a successful upload as failed
+      } catch (pruneErr) {
+        console.warn('[ReadBook Backup] Remote retention pruning failed:', pruneErr);
       }
 
       const record = this.recordAudit({

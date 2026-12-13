@@ -1,8 +1,5 @@
 import type { MiddlewareHandler } from 'hono';
 
-/**
- * Adds standard production HTTP security headers.
- */
 export function securityHeadersMiddleware(): MiddlewareHandler {
   return async (c, next) => {
     await next();
@@ -18,27 +15,37 @@ interface RateBucket {
   resetAt: number;
 }
 
-/**
- * Lightweight sliding-window in-memory rate limiter (used to protect login endpoint).
- */
 export function createRateLimitMiddleware(options: {
   windowMs: number;
   maxRequests: number;
+  maxBuckets?: number;
+  trustProxy?: boolean;
   message?: string;
 }): MiddlewareHandler {
   const buckets = new Map<string, RateBucket>();
+  const maxBuckets = options.maxBuckets ?? 2000;
 
   return async (c, next) => {
-    const ip =
-      c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
-      c.req.header('x-real-ip') ||
-      'local';
+    const socketIp = (
+      c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined
+    )?.incoming?.socket?.remoteAddress;
+
+    const ip = options.trustProxy
+      ? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
+        c.req.header('x-real-ip')?.trim() ||
+        socketIp ||
+        'direct'
+      : socketIp || 'direct';
 
     const now = Date.now();
-    // Periodically sweep expired entries to keep memory bounded
-    if (buckets.size > 500) {
+    if (buckets.size >= maxBuckets) {
       for (const [k, v] of buckets.entries()) {
         if (v.resetAt <= now) buckets.delete(k);
+      }
+      while (buckets.size >= maxBuckets) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        buckets.delete(oldestKey);
       }
     }
 

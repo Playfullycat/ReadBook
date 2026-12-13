@@ -96,11 +96,12 @@ function mapJobRow(row: PreprocessJobRow): PreprocessJobSummary {
   };
 }
 
+type ActiveRunState = 'running' | 'pausing' | 'cancelling' | 'restarting';
+
 export class PreprocessService {
   private readonly listeners = new Set<SseListener>();
-  private readonly activeJobIds = new Set<string>();
-  private readonly pauseRequests = new Set<string>();
-  private readonly cancelRequests = new Set<string>();
+  private readonly sseClosers = new Set<() => void>();
+  private readonly runStates = new Map<string, ActiveRunState>();
   private runningPromises: Promise<void>[] = [];
 
   constructor(
@@ -117,14 +118,37 @@ export class PreprocessService {
     };
   }
 
+  registerSseCloser(closer: () => void): () => void {
+    this.sseClosers.add(closer);
+    return () => {
+      this.sseClosers.delete(closer);
+    };
+  }
+
+  closeAllSseStreams(): void {
+    for (const closer of [...this.sseClosers]) {
+      try {
+        closer();
+      } catch {}
+    }
+    this.sseClosers.clear();
+  }
+
   private emit(event: PreprocessSseEvent): void {
     for (const listener of this.listeners) {
       try {
         listener(event);
-      } catch {
-        // Ignore disconnected listeners
-      }
+      } catch {}
     }
+  }
+
+  notifyChapterUpdated(bookId: string, chapterIndex: number, analysisStatus: string): void {
+    this.emit({
+      type: 'chapter_updated',
+      bookId,
+      chapterIndex,
+      analysisStatus
+    });
   }
 
   listJobs(bookId?: string): PreprocessJobSummary[] {
@@ -260,6 +284,29 @@ export class PreprocessService {
 
   enqueueJob(input: StartPreprocessInput): PreprocessJobSummary {
     const targetChapters = this.resolveTargetChapters(input);
+    const existingForBook = this.listJobs(input.bookId).filter(
+      (j) => j.status === 'queued' || j.status === 'running' || j.status === 'paused'
+    );
+
+    for (const active of existingForBook) {
+      if (
+        (active.status === 'queued' || active.status === 'running') &&
+        meetsAnalysisLevel(active.mode, input.mode) &&
+        targetChapters.every((ch) => active.targetChapters.includes(ch))
+      ) {
+        return active;
+      }
+      this.cancelJob(active.id);
+    }
+
+    const totalBookChapters = Number(
+      (
+        this.dbCtx.db
+          .prepare('SELECT COUNT(*) AS cnt FROM chapters WHERE book_id = ?')
+          .get(input.bookId) as { cnt: number }
+      ).cnt
+    );
+
     const { totalInScope, alreadyDone } = this.loadPendingSentences(
       input.bookId,
       targetChapters,
@@ -269,6 +316,7 @@ export class PreprocessService {
     const jobId = crypto.randomUUID();
     const initialStatus: PreprocessJobStatus =
       alreadyDone >= totalInScope ? 'done' : 'queued';
+    const coversFullBook = targetChapters.length >= totalBookChapters;
 
     this.dbCtx.db
       .prepare(
@@ -291,11 +339,15 @@ export class PreprocessService {
       .prepare(
         `UPDATE books
          SET preprocess_mode = ?,
-             preprocess_status = CASE WHEN ? = 'done' THEN 'done' ELSE 'queued' END,
+             preprocess_status = CASE
+               WHEN ? = 'done' AND ? = 1 THEN 'done'
+               WHEN ? = 'done' THEN CASE WHEN preprocess_status = 'none' THEN 'partial' ELSE preprocess_status END
+               ELSE 'queued'
+             END,
              updated_at = datetime('now')
          WHERE id = ?`
       )
-      .run(input.mode, initialStatus, input.bookId);
+      .run(input.mode, initialStatus, coversFullBook ? 1 : 0, initialStatus, input.bookId);
 
     const job = this.getJob(jobId)!;
     this.emit({ type: 'job_updated', job });
@@ -311,8 +363,8 @@ export class PreprocessService {
     const job = this.getJob(jobId);
     if (!job) return null;
 
-    if (job.status === 'running') {
-      this.pauseRequests.add(jobId);
+    if (this.runStates.has(jobId)) {
+      this.runStates.set(jobId, 'pausing');
     }
     if (job.status === 'queued' || job.status === 'running') {
       this.updateJobRecord(jobId, { status: 'paused' });
@@ -325,10 +377,12 @@ export class PreprocessService {
     if (!job) return null;
 
     if (job.status === 'paused' || job.status === 'failed') {
-      this.pauseRequests.delete(jobId);
-      this.cancelRequests.delete(jobId);
       this.updateJobRecord(jobId, { status: 'queued', errorMessage: null });
-      this.scheduleRunner(jobId);
+      if (this.runStates.has(jobId)) {
+        this.runStates.set(jobId, 'restarting');
+      } else {
+        this.scheduleRunner(jobId);
+      }
     }
     return this.getJob(jobId);
   }
@@ -341,17 +395,42 @@ export class PreprocessService {
     const job = this.getJob(jobId);
     if (!job) return null;
 
-    this.cancelRequests.add(jobId);
-    this.pauseRequests.delete(jobId);
-    if (job.status === 'queued' || job.status === 'paused' || job.status === 'running') {
+    if (this.runStates.has(jobId)) {
+      this.runStates.set(jobId, 'cancelling');
+    }
+    if (
+      job.status === 'queued' ||
+      job.status === 'paused' ||
+      job.status === 'running' ||
+      job.status === 'failed'
+    ) {
       this.updateJobRecord(jobId, { status: 'cancelled' });
+      const firstChapter = this.dbCtx.db
+        .prepare('SELECT id FROM chapters WHERE book_id = ? ORDER BY chapter_index ASC LIMIT 1')
+        .get(job.bookId) as { id: string } | undefined;
+      if (firstChapter) {
+        this.analysisService.recomputeChapterAndBookStatus(firstChapter.id);
+      }
     }
     return this.getJob(jobId);
   }
 
-  /**
-   * Automatically resumes any jobs that were queued or interrupted before server restart.
-   */
+  cancelJobsForBook(bookId: string): void {
+    const jobs = this.listJobs(bookId);
+    for (const j of jobs) {
+      if (j.status === 'queued' || j.status === 'running' || j.status === 'paused') {
+        this.cancelJob(j.id);
+      }
+    }
+  }
+
+  async pauseAllAndDrain(): Promise<void> {
+    for (const jobId of this.runStates.keys()) {
+      this.runStates.set(jobId, 'pausing');
+    }
+    await this.waitForIdle();
+  }
+
   resumeInterruptedJobs(): number {
     const rows = this.dbCtx.db
       .prepare(
@@ -412,11 +491,15 @@ export class PreprocessService {
   }
 
   private scheduleRunner(jobId: string): void {
-    if (this.activeJobIds.has(jobId)) return;
-    this.activeJobIds.add(jobId);
+    if (this.runStates.has(jobId)) return;
+    this.runStates.set(jobId, 'running');
 
     const promise = this.runJob(jobId).finally(() => {
-      this.activeJobIds.delete(jobId);
+      const endState = this.runStates.get(jobId);
+      this.runStates.delete(jobId);
+      if (endState === 'restarting') {
+        this.scheduleRunner(jobId);
+      }
       this.runningPromises = this.runningPromises.filter((p) => p !== promise);
     });
 
@@ -448,6 +531,12 @@ export class PreprocessService {
     );
 
     if (pendingByChapter.length === 0) {
+      const chRows = this.dbCtx.db
+        .prepare('SELECT id FROM chapters WHERE book_id = ?')
+        .all(job.bookId) as Array<{ id: string }>;
+      for (const ch of chRows) {
+        this.analysisService.recomputeChapterAndBookStatus(ch.id);
+      }
       this.updateJobRecord(jobId, {
         status: 'done',
         processedUnits: totalInScope,
@@ -469,7 +558,6 @@ export class PreprocessService {
       .prepare(`UPDATE books SET preprocess_status = 'processing', updated_at = datetime('now') WHERE id = ?`)
       .run(job.bookId);
 
-    // Flatten into chapter-scoped adaptive word-budget batches to prevent long-sentence timeouts
     const batches: Array<{
       chapterId: string;
       chapterIndex: number;
@@ -528,9 +616,11 @@ export class PreprocessService {
       return savedCount;
     };
 
+    const isContinuing = () => this.runStates.get(jobId) === 'running';
+
     const worker = async (): Promise<void> => {
       while (true) {
-        if (fatalError || this.pauseRequests.has(jobId) || this.cancelRequests.has(jobId)) {
+        if (fatalError || !isContinuing()) {
           return;
         }
 
@@ -549,7 +639,8 @@ export class PreprocessService {
             fetchImpl: this.fetchImpl
           });
 
-          if (this.cancelRequests.has(jobId)) {
+          const curState = this.runStates.get(jobId);
+          if (curState === 'cancelling') {
             return;
           }
 
@@ -559,11 +650,13 @@ export class PreprocessService {
           }
 
           processedUnits += savedCount;
-          this.updateJobRecord(jobId, {
-            status: this.pauseRequests.has(jobId) ? 'paused' : 'running',
-            processedUnits,
-            totalUnits: totalInScope
-          });
+          if (curState === 'running' || curState === 'pausing') {
+            this.updateJobRecord(jobId, {
+              status: curState === 'pausing' ? 'paused' : 'running',
+              processedUnits,
+              totalUnits: totalInScope
+            });
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           lastBatchError = msg;
@@ -576,7 +669,6 @@ export class PreprocessService {
             fatalError = `连续 ${consecutiveFailures} 批请求失败，已自动暂停中断（最后错误：${msg}）`;
             return;
           }
-          // Transient single-batch failure: keep going on remaining batches instead of aborting the whole book
           await new Promise((r) => setTimeout(r, 1500));
         }
       }
@@ -584,19 +676,14 @@ export class PreprocessService {
 
     await Promise.all(Array.from({ length: Math.min(concurrency, batches.length) }, () => worker()));
 
-    // Automatic sequential mop-up pass for any occasional skipped/failed sentences when relay is healthy
-    if (
-      !fatalError &&
-      !this.pauseRequests.has(jobId) &&
-      !this.cancelRequests.has(jobId)
-    ) {
+    if (!fatalError && isContinuing()) {
       const afterFirstPass = this.loadPendingSentences(job.bookId, job.targetChapters, job.mode);
       const remainingCount = afterFirstPass.totalInScope - afterFirstPass.alreadyDone;
       if (remainingCount > 0 && remainingCount <= 24) {
         processedUnits = afterFirstPass.alreadyDone;
         for (const ch of afterFirstPass.pendingByChapter) {
           for (const sent of ch.sentences) {
-            if (this.pauseRequests.has(jobId) || this.cancelRequests.has(jobId)) break;
+            if (!isContinuing()) break;
             try {
               const retryMap = await analyzeSentencesBatchWithAi({
                 sentences: [sent],
@@ -607,6 +694,7 @@ export class PreprocessService {
                 timeoutMs: effectiveTimeoutMs,
                 fetchImpl: this.fetchImpl
               });
+              if (!isContinuing()) break;
               const saved = saveBatchResults(ch.chapterId, [sent], retryMap);
               if (saved > 0) {
                 processedUnits += saved;
@@ -624,19 +712,21 @@ export class PreprocessService {
       }
     }
 
-    // Refresh chapter statuses for all target chapters
     for (const ch of pendingByChapter) {
       this.analysisService.recomputeChapterAndBookStatus(ch.chapterId);
     }
 
-    if (this.cancelRequests.has(jobId)) {
-      this.cancelRequests.delete(jobId);
+    const exitState = this.runStates.get(jobId);
+    if (exitState === 'cancelling') {
       this.updateJobRecord(jobId, { status: 'cancelled', processedUnits });
       return;
     }
 
-    if (this.pauseRequests.has(jobId)) {
-      this.pauseRequests.delete(jobId);
+    if (exitState === 'restarting') {
+      return;
+    }
+
+    if (exitState === 'pausing') {
       this.updateJobRecord(jobId, { status: 'paused', processedUnits });
       return;
     }

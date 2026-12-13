@@ -59,7 +59,6 @@ export function LibraryPage() {
   const [editAuthor, setEditAuthor] = useState('');
   const [deletingBookId, setDeletingBookId] = useState<string | null>(null);
 
-  // Quick Preprocess Modal State
   const [preprocessTarget, setPreprocessTarget] = useState<BookSummary | null>(null);
   const [ppMode, setPpMode] = useState<'light' | 'standard' | 'deep'>('standard');
   const [ppScope, setPpScope] = useState<PreprocessScope>('all');
@@ -145,13 +144,15 @@ export function LibraryPage() {
 
   const cancelJobMutation = useMutation({
     mutationFn: api.cancelPreprocessJob,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] })
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] });
+      queryClient.invalidateQueries({ queryKey: ['books'] });
+    }
   });
 
   const books = booksQuery.data?.books ?? [];
   const jobs = jobsQuery.data?.jobs ?? [];
 
-  // Map bookId -> latest job
   const latestJobByBook = useMemo(() => {
     const map = new Map<string, PreprocessJobSummary>();
     for (const job of jobs) {
@@ -181,7 +182,6 @@ export function LibraryPage() {
 
   return (
     <div className="space-y-6 pb-12">
-      {/* Header */}
       <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">我的英语书架</h1>
@@ -218,7 +218,6 @@ export function LibraryPage() {
         </div>
       </header>
 
-      {/* Search Bar */}
       {books.length > 0 && (
         <div className="relative max-w-md">
           <Search className="w-4 h-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -233,7 +232,6 @@ export function LibraryPage() {
         </div>
       )}
 
-      {/* Content */}
       {booksQuery.isLoading ? (
         <div className="flex items-center gap-2.5 text-secondary py-12">
           <Loader2 className="w-5 h-5 animate-spin" />
@@ -300,7 +298,6 @@ export function LibraryPage() {
                 key={book.id}
                 className="surface-card rounded-2xl overflow-hidden flex flex-col justify-between transition-colors duration-150 hover:border-teal-700/40"
               >
-                {/* Top Cover + Meta */}
                 <div
                   onClick={() => navigate(`/read/${book.id}/${book.lastChapterIndex}`)}
                   className="p-5 flex gap-4 cursor-pointer flex-1"
@@ -339,7 +336,6 @@ export function LibraryPage() {
                     </div>
                   )}
 
-                  {/* Details */}
                   <div className="min-w-0 flex-1 flex flex-col justify-between gap-2">
                     <div>
                       <div className="flex items-center gap-1.5 flex-wrap mb-1">
@@ -393,7 +389,6 @@ export function LibraryPage() {
                   </div>
                 </div>
 
-                {/* Live Preprocess Job Banner */}
                 {showJobPanel && job && (
                   <div
                     className="px-4 py-2.5 border-t space-y-1.5 text-xs"
@@ -483,14 +478,25 @@ export function LibraryPage() {
                     )}
 
                     {job.errorMessage && (
-                      <p className="text-[11px] text-red-600 line-clamp-2 m-0">
-                        {job.errorMessage}
-                      </p>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <p className="text-[11px] text-red-600 line-clamp-2 m-0 flex-1">
+                          {job.errorMessage}
+                        </p>
+                        {job.status === 'failed' && (
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/read/${book.id}/${book.lastChapterIndex}?webAi=1`)}
+                            className="text-[11px] font-semibold underline cursor-pointer shrink-0"
+                            style={{ color: 'var(--accent-primary)' }}
+                          >
+                            改用网页 AI 免 Key →
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
 
-                {/* Progress + Actions Footer */}
                 <div
                   className="px-5 py-3 border-t space-y-2.5"
                   style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
@@ -557,6 +563,7 @@ export function LibraryPage() {
                           <button
                             type="button"
                             onClick={() => {
+                              startJobMutation.reset();
                               setPreprocessTarget(book);
                               setPpMode('standard');
                               setPpScope('all');
@@ -594,7 +601,6 @@ export function LibraryPage() {
         </div>
       )}
 
-      {/* Import Book Modal */}
       <ImportBookModal
         open={importOpen}
         onClose={() => setImportOpen(false)}
@@ -604,11 +610,13 @@ export function LibraryPage() {
         }}
       />
 
-      {/* Quick Preprocess Modal */}
       {preprocessTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45"
-          onClick={() => setPreprocessTarget(null)}
+          onClick={() => {
+            startJobMutation.reset();
+            setPreprocessTarget(null);
+          }}
         >
           <div
             className="surface-card rounded-2xl p-6 max-w-md w-full space-y-4 shadow-xl"
@@ -681,10 +689,45 @@ export function LibraryPage() {
               </div>
             </div>
 
+            {startJobMutation.error && (
+              <div className="rounded-xl px-3 py-2.5 border border-red-500/30 bg-red-500/10 text-red-600 text-xs flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-snug break-words">
+                  {startJobMutation.error instanceof Error
+                    ? startJobMutation.error.message
+                    : '启动后台预处理失败'}
+                </span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                const targetBook = preprocessTarget;
+                startJobMutation.reset();
+                setPreprocessTarget(null);
+                navigate(`/read/${targetBook.id}/${targetBook.lastChapterIndex}?webAi=1`);
+              }}
+              className="w-full rounded-xl px-3.5 py-2.5 border text-left text-xs font-semibold cursor-pointer transition-colors flex items-center justify-between gap-2"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                borderColor: 'var(--accent-primary)',
+                color: 'var(--accent-primary)'
+              }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>没有 API 额度？用网页端 AI 免 Key 复制回填 →</span>
+              </span>
+            </button>
+
             <div className="flex justify-end gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => setPreprocessTarget(null)}
+                onClick={() => {
+                  startJobMutation.reset();
+                  setPreprocessTarget(null);
+                }}
                 className="btn-secondary"
               >
                 取消
@@ -714,7 +757,6 @@ export function LibraryPage() {
         </div>
       )}
 
-      {/* Edit Book Metadata Modal */}
       {editingBook && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45"

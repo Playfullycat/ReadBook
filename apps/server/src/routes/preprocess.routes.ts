@@ -57,25 +57,19 @@ export function createPreprocessRoutes(preprocessService: PreprocessService): Ho
 
     return streamSSE(c, async (stream) => {
       let closed = false;
+      let resolveDone: (() => void) | null = null;
+      const markClosed = () => {
+        if (closed) return;
+        closed = true;
+        resolveDone?.();
+      };
+
       const safeWrite = (msg: { event: string; data: string }) => {
         if (closed) return;
         void stream.writeSSE(msg).catch(() => {
-          closed = true;
+          markClosed();
         });
       };
-
-      const snapshot: PreprocessSseEvent = {
-        type: 'snapshot',
-        jobs: preprocessService.listJobs()
-      };
-      await stream
-        .writeSSE({
-          event: 'message',
-          data: JSON.stringify(snapshot)
-        })
-        .catch(() => {
-          closed = true;
-        });
 
       const unsubscribe = preprocessService.subscribe((evt) => {
         safeWrite({
@@ -84,23 +78,45 @@ export function createPreprocessRoutes(preprocessService: PreprocessService): Ho
         });
       });
 
+      const unregisterCloser = preprocessService.registerSseCloser(() => {
+        markClosed();
+        void stream.close().catch(() => undefined);
+      });
+
       const heartbeat = setInterval(() => {
         safeWrite({ event: 'ping', data: 'ok' });
       }, 15000);
 
       stream.onAbort(() => {
+        markClosed();
+      });
+
+      try {
+        const snapshot: PreprocessSseEvent = {
+          type: 'snapshot',
+          jobs: preprocessService.listJobs()
+        };
+        await stream
+          .writeSSE({
+            event: 'message',
+            data: JSON.stringify(snapshot)
+          })
+          .catch(() => {
+            markClosed();
+          });
+
+        if (!closed) {
+          await new Promise<void>((resolve) => {
+            resolveDone = resolve;
+            if (closed) resolve();
+          });
+        }
+      } finally {
         closed = true;
         clearInterval(heartbeat);
         unsubscribe();
-      });
-
-      await new Promise<void>((resolve) => {
-        if (closed) {
-          resolve();
-          return;
-        }
-        stream.onAbort(() => resolve());
-      });
+        unregisterCloser();
+      }
     });
   });
 

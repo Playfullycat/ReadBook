@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import {
   joinTokens,
   splitIndicesToChunks,
+  type ChapterWebImportInput,
+  type ChapterWebImportResponse,
+  type ChapterWebPromptInput,
+  type ChapterWebPromptResponse,
   type ChunkCritiqueResponse,
   type PhraseLookupInput,
   type PhraseLookupResponse,
@@ -10,7 +14,8 @@ import {
   type SentenceChunk,
   type SentenceGrammar,
   type SentencePhrase,
-  type SentenceRecord
+  type SentenceRecord,
+  type WebAiPromptPacket
 } from '@readbook/shared';
 import type { DatabaseContext } from '../db/index.js';
 import type { SettingsService, AiRuntimeConfig } from './settings.service.js';
@@ -18,10 +23,13 @@ import {
   alignPhrasesToTokens,
   analyzeSentencesBatchWithAi,
   buildLocalFallbackAnalysis,
+  buildWebAiBatchPrompt,
   lookupSpanWithAi,
   meetsAnalysisLevel,
+  parseBatchAnalysisResponse,
   type ActivePreprocessMode,
-  type AnalyzedSentencePayload
+  type AnalyzedSentencePayload,
+  type SentenceToAnalyze
 } from '../lib/chunk-analyzer.js';
 import { enhanceCritiqueWithAi, evaluateChunkSplits } from '../lib/chunk-critique.js';
 import { detectLocalPhrasesInTokens } from '../lib/local-phrases.js';
@@ -93,13 +101,31 @@ export class AnalysisService {
   saveSentenceAnalysis(
     sentenceId: string,
     payload: AnalyzedSentencePayload,
-    mode: ActivePreprocessMode
+    mode: ActivePreprocessMode,
+    force = false
   ): SentenceRecord | null {
     const existing = this.getSentenceRecord(sentenceId);
     if (!existing) return null;
 
-    const mergedTranslation = payload.translation ?? existing.translation;
-    const mergedGrammar = payload.grammar ?? existing.grammar;
+    const existingOutranks =
+      !force &&
+      existing.analyzedLevel !== 'none' &&
+      !meetsAnalysisLevel(mode, existing.analyzedLevel);
+
+    const nextChunks =
+      existingOutranks && existing.aiChunks && existing.aiChunks.length > 0
+        ? existing.aiChunks
+        : payload.chunks;
+    const nextPhrases =
+      existingOutranks && existing.phrases && existing.phrases.length > 0
+        ? existing.phrases
+        : payload.phrases;
+    const mergedTranslation = existingOutranks
+      ? existing.translation ?? payload.translation
+      : payload.translation ?? existing.translation;
+    const mergedGrammar = existingOutranks
+      ? existing.grammar ?? payload.grammar
+      : payload.grammar ?? existing.grammar;
     const nextLevel: PreprocessMode = meetsAnalysisLevel(existing.analyzedLevel, mode)
       ? existing.analyzedLevel
       : mode;
@@ -116,8 +142,8 @@ export class AnalysisService {
          WHERE id = ?`
       )
       .run(
-        JSON.stringify(payload.chunks),
-        JSON.stringify(payload.phrases),
+        JSON.stringify(nextChunks),
+        JSON.stringify(nextPhrases),
         mergedTranslation,
         mergedGrammar ? JSON.stringify(mergedGrammar) : null,
         nextLevel,
@@ -170,7 +196,6 @@ export class AnalysisService {
       )
       .run(chapterStatus, analysisLevel, chapterId);
 
-    // Recompute book-level preprocess status
     const bookStats = this.dbCtx.db
       .prepare(
         `SELECT
@@ -307,7 +332,6 @@ export class AnalysisService {
       input.spanEnd >= input.spanStart &&
       input.spanEnd < tokens.length;
 
-    // 1. Instant hit from preprocessed/stored phrases (Phrase-First Priority!)
     if (!hasCustomSpan && !input.preferWordOnly && sentence.phrases && sentence.phrases.length > 0) {
       const hit = sentence.phrases.find(
         (p) => input.tokenIndex >= p.start && input.tokenIndex <= p.end
@@ -337,7 +361,6 @@ export class AnalysisService {
     const spanEnd = hasCustomSpan ? input.spanEnd! : spanStart;
     const targetText = joinTokens(tokens.slice(spanStart, spanEnd + 1));
 
-    // 2. Check SQLite phrase_cache for this exact target + sentence context
     const normalizedKey = `${input.preferWordOnly ? 'w:' : 'p:'}${targetText.toLowerCase().trim()}`;
     const contextHash = crypto
       .createHash('sha256')
@@ -358,7 +381,6 @@ export class AnalysisService {
       };
     }
 
-    // 3. Check local curated collocation dictionary (instant fallback if AI isn't configured)
     const ai = this.settingsService.getAiRuntimeConfig();
     if (!hasCustomSpan && !input.preferWordOnly) {
       const localPhrases = detectLocalPhrasesInTokens(tokens);
@@ -386,7 +408,6 @@ export class AnalysisService {
       }
     }
 
-    // 4. Live AI contextual lookup (recognizes multi-word phrases even for un-preprocessed books!)
     if (!isAiReady(ai)) {
       throw new Error('尚未配置 AI API Key，请前往「系统设置」配置接口，或点击内置高频词组体验离线识别');
     }
@@ -426,7 +447,6 @@ export class AnalysisService {
         matchedStart = matchedPhrase.start;
         matchedEnd = matchedPhrase.end;
 
-        // Persist discovered phrase into sentence.phrases_json so future clicks on any word in it are 0ms instant!
         const existingPhrases = sentence.phrases ?? [];
         const alreadyCovered = existingPhrases.some(
           (p) => p.start === matchedPhrase!.start && p.end === matchedPhrase!.end
@@ -527,7 +547,6 @@ export class AnalysisService {
       throw new Error('句子不存在');
     }
 
-    // Save provided splits first if caller sent unsaved draft splits
     if (splitIndices !== undefined) {
       sentence = this.saveUserChunks(sentenceId, splitIndices);
     }
@@ -535,15 +554,12 @@ export class AnalysisService {
     const userChunks =
       sentence.userChunks ?? [{ start: 0, end: Math.max(0, sentence.tokens.length - 1) }];
 
-    // Ensure AI reference chunks exist (auto-analyze if AI is configured; otherwise fallback locally)
     const ai = this.settingsService.getAiRuntimeConfig();
     if (!sentence.aiChunks && isAiReady(ai)) {
       try {
         const res = await this.analyzeSentenceOnDemand(sentenceId, 'light', false);
         sentence = res.sentence;
-      } catch {
-        // Gracefully fall back to local reference chunks below
-      }
+      } catch {}
     }
 
     const fallback = buildLocalFallbackAnalysis({
@@ -586,9 +602,7 @@ export class AnalysisService {
           comparison: localEval.comparison,
           source: 'ai'
         };
-      } catch {
-        // Fall through to deterministic local critique
-      }
+      } catch {}
     }
 
     return {
@@ -600,6 +614,191 @@ export class AnalysisService {
       diffs: localEval.diffs,
       comparison: localEval.comparison,
       source: 'local'
+    };
+  }
+
+  private loadChapterSentencesForWebAi(
+    bookId: string,
+    chapterIndex: number
+  ): {
+    book: { id: string; title: string };
+    chapter: { id: string; title: string; chapterIndex: number };
+    sentences: Array<
+      SentenceToAnalyze & {
+        ordinal: number;
+        promptId: string;
+        analyzedLevel: PreprocessMode;
+      }
+    >;
+  } {
+    const book = this.dbCtx.db
+      .prepare('SELECT id, title FROM books WHERE id = ?')
+      .get(bookId) as { id: string; title: string } | undefined;
+    const chapter = this.dbCtx.db
+      .prepare(
+        'SELECT id, title, chapter_index FROM chapters WHERE book_id = ? AND chapter_index = ?'
+      )
+      .get(bookId, chapterIndex) as
+      | { id: string; title: string; chapter_index: number }
+      | undefined;
+
+    if (!book || !chapter) {
+      throw new Error('书籍或章节不存在');
+    }
+
+    const rows = this.dbCtx.db
+      .prepare(
+        `SELECT id, text, tokens_json, analyzed_level
+         FROM sentences
+         WHERE chapter_id = ?
+         ORDER BY paragraph_index ASC, sentence_index ASC`
+      )
+      .all(chapter.id) as Array<{
+      id: string;
+      text: string;
+      tokens_json: string;
+      analyzed_level: PreprocessMode;
+    }>;
+
+    const sentences = rows.map((row, ordinal) => ({
+      id: row.id,
+      text: row.text,
+      tokens: safeParseJson<string[]>(row.tokens_json) ?? [],
+      ordinal,
+      promptId: String(ordinal),
+      analyzedLevel: row.analyzed_level
+    }));
+
+    return {
+      book,
+      chapter: {
+        id: chapter.id,
+        title: chapter.title,
+        chapterIndex: Number(chapter.chapter_index)
+      },
+      sentences
+    };
+  }
+
+  buildChapterWebPrompt(input: ChapterWebPromptInput): ChapterWebPromptResponse {
+    const { book, chapter, sentences } = this.loadChapterSentencesForWebAi(
+      input.bookId,
+      input.chapterIndex
+    );
+    const onlyPending = input.onlyPending ?? true;
+    const targetSentences = onlyPending
+      ? sentences.filter((s) => !meetsAnalysisLevel(s.analyzedLevel, input.mode))
+      : sentences;
+
+    const packetSize = Math.max(10, Math.min(80, input.packetSize ?? 45));
+    const slices: Array<typeof targetSentences> = [];
+    for (let i = 0; i < targetSentences.length; i += packetSize) {
+      slices.push(targetSentences.slice(i, i + packetSize));
+    }
+
+    const packets: WebAiPromptPacket[] = slices.map((slice, packetIndex) => ({
+      packetIndex,
+      packetCount: slices.length,
+      sentenceIds: slice.map((s) => s.id),
+      sentenceOrdinals: slice.map((s) => s.ordinal),
+      sentenceCount: slice.length,
+      prompt: buildWebAiBatchPrompt(slice, input.mode)
+    }));
+
+    return {
+      bookId: book.id,
+      bookTitle: book.title,
+      chapterId: chapter.id,
+      chapterIndex: chapter.chapterIndex,
+      chapterTitle: chapter.title,
+      mode: input.mode,
+      onlyPending,
+      totalSentencesInChapter: sentences.length,
+      targetSentenceCount: targetSentences.length,
+      packets
+    };
+  }
+
+  importChapterWebResponse(input: ChapterWebImportInput): ChapterWebImportResponse {
+    const { book, chapter, sentences } = this.loadChapterSentencesForWebAi(
+      input.bookId,
+      input.chapterIndex
+    );
+    if (sentences.length === 0) {
+      throw new Error('当前章节没有可导入的句子');
+    }
+
+    let targetSentences = sentences;
+    if (input.sentenceIds && input.sentenceIds.length > 0) {
+      const byId = new Map(sentences.map((s) => [s.id, s]));
+      const seen = new Set<string>();
+      targetSentences = [];
+      for (const id of input.sentenceIds) {
+        if (seen.has(id)) continue;
+        const found = byId.get(id);
+        if (found) {
+          seen.add(id);
+          targetSentences.push(found);
+        }
+      }
+      if (targetSentences.length === 0) {
+        throw new Error('指定的句子不属于当前章节');
+      }
+    }
+
+    let { matched } = parseBatchAnalysisResponse(input.rawResponse, targetSentences, {
+      allowIndexFallback: true
+    });
+
+    if (matched.size === 0 && targetSentences.length < sentences.length) {
+      matched = parseBatchAnalysisResponse(input.rawResponse, sentences, {
+        allowIndexFallback: false
+      }).matched;
+    }
+
+    if (matched.size === 0) {
+      throw new Error('粘贴的 JSON 中没有匹配当前章节的句子编号，请核对分包后重试');
+    }
+
+    const force = Boolean(input.force);
+    let importedCount = 0;
+    let chapterStatus = 'none';
+    const db = this.dbCtx.db;
+
+    db.exec('BEGIN');
+    try {
+      for (const [sentenceId, payload] of matched.entries()) {
+        const saved = this.saveSentenceAnalysis(sentenceId, payload, input.mode, force);
+        if (saved) {
+          importedCount += 1;
+        }
+      }
+      const recomputed = this.recomputeChapterAndBookStatus(chapter.id);
+      chapterStatus = recomputed?.chapterStatus ?? 'none';
+      db.exec('COMMIT');
+    } catch (err) {
+      if (db.isTransaction) {
+        db.exec('ROLLBACK');
+      }
+      throw err;
+    }
+
+    const afterRows = db
+      .prepare('SELECT analyzed_level FROM sentences WHERE chapter_id = ?')
+      .all(chapter.id) as Array<{ analyzed_level: PreprocessMode }>;
+    const remainingPendingInChapter = afterRows.filter(
+      (r) => !meetsAnalysisLevel(r.analyzed_level, input.mode)
+    ).length;
+
+    return {
+      bookId: book.id,
+      chapterIndex: chapter.chapterIndex,
+      mode: input.mode,
+      importedCount,
+      requestedCount: targetSentences.length,
+      remainingPendingInChapter,
+      totalSentencesInChapter: sentences.length,
+      chapterStatus
     };
   }
 }

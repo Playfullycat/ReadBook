@@ -7,9 +7,9 @@ interface ThemeStore {
 }
 
 const THEME_WINDOW_COLORS: Record<ReaderTheme, string> = {
-  light: '#f8faf9',
-  sepia: '#f6f1e7',
-  dark: '#121619'
+  light: '#f8f9fa',
+  sepia: '#faf7f0',
+  dark: '#141311'
 };
 
 function applyDocumentTheme(theme: ReaderTheme): void {

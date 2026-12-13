@@ -18,12 +18,26 @@ export interface ServerConfig {
   webDistDir: string;
   appSecret: string;
   envAuthPassword: string | null;
+  trustProxy: boolean;
+  allowedOrigins: string[];
+  allowPrivateNetworkUrls: boolean;
   version: string;
+}
+
+function parseBoolEnv(raw: string | undefined, defaultValue: boolean): boolean {
+  if (raw === undefined || raw.trim() === '') return defaultValue;
+  const normalized = raw.trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+  return defaultValue;
 }
 
 export function resolveOrCreateAppSecret(dataDir: string, explicitSecret?: string): string {
   const trimmed = explicitSecret?.trim();
-  if (trimmed && trimmed.length >= 16) {
+  if (trimmed && trimmed.length > 0) {
+    if (trimmed.length < 16) {
+      throw new Error('环境变量 APP_SECRET 长度至少需要 16 个字符');
+    }
     return trimmed;
   }
 
@@ -37,8 +51,19 @@ export function resolveOrCreateAppSecret(dataDir: string, explicitSecret?: strin
   }
 
   const generated = crypto.randomBytes(32).toString('hex');
-  fs.writeFileSync(secretFile, generated, { encoding: 'utf8', mode: 0o600 });
-  return generated;
+  try {
+    fs.writeFileSync(secretFile, generated, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    return generated;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      const concurrent = fs.readFileSync(secretFile, 'utf8').trim();
+      if (concurrent.length >= 32) return concurrent;
+    }
+    const tmpSecret = `${secretFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpSecret, generated, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpSecret, secretFile);
+    return generated;
+  }
 }
 
 export function loadConfig(overrides: Partial<{
@@ -46,8 +71,12 @@ export function loadConfig(overrides: Partial<{
   host: string;
   dataDir: string;
   dbPath: string;
+  webDistDir: string;
   appSecret: string;
   envAuthPassword: string | null;
+  trustProxy: boolean;
+  allowedOrigins: string[];
+  allowPrivateNetworkUrls: boolean;
 }> = {}): ServerConfig {
   const port = overrides.port ?? Number(process.env.PORT || 8787);
   const host = overrides.host ?? (process.env.HOST || '0.0.0.0');
@@ -57,7 +86,9 @@ export function loadConfig(overrides: Partial<{
   const booksDir = path.join(dataDir, 'books');
   const backupsDir = path.join(dataDir, 'backups');
   const ttsCacheDir = path.join(dataDir, 'tts-cache');
-  const webDistDir = path.resolve(process.env.WEB_DIST_DIR || path.join(workspaceRoot, 'apps/web/dist'));
+  const webDistDir = path.resolve(
+    overrides.webDistDir ?? process.env.WEB_DIST_DIR ?? path.join(workspaceRoot, 'apps/web/dist')
+  );
 
   if (dbPath !== ':memory:') {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -76,6 +107,17 @@ export function loadConfig(overrides: Partial<{
     overrides.envAuthPassword !== undefined ? overrides.envAuthPassword : process.env.AUTH_PASSWORD;
   const envAuthPassword = envAuthRaw && envAuthRaw.trim().length > 0 ? envAuthRaw.trim() : null;
 
+  const trustProxy = overrides.trustProxy ?? parseBoolEnv(process.env.TRUST_PROXY, false);
+  const allowedOrigins =
+    overrides.allowedOrigins ??
+    (process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  const allowPrivateNetworkUrls =
+    overrides.allowPrivateNetworkUrls ??
+    parseBoolEnv(process.env.ALLOW_PRIVATE_NETWORK_URLS, true);
+
   return {
     port,
     host,
@@ -87,6 +129,9 @@ export function loadConfig(overrides: Partial<{
     webDistDir,
     appSecret,
     envAuthPassword,
+    trustProxy,
+    allowedOrigins,
+    allowPrivateNetworkUrls,
     version: '0.1.0'
   };
 }

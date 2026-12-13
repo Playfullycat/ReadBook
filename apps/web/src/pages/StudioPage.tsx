@@ -6,6 +6,7 @@ import {
   type ArticleStyle,
   type CefrLevel,
   type NovelGenre,
+  type StudioWebImportResponse,
   type VocabProfile
 } from '@readbook/shared';
 import {
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { VocabAssessmentModal } from '../components/VocabAssessmentModal';
+import { WebAiBridgeModal, type WebAiBridgeTarget } from '../components/WebAiBridgeModal';
 
 const CEFR_MAP: Array<{ level: CefrLevel; label: string; words: number }> = [
   { level: 'A2', label: 'A2 · 2000词', words: 2000 },
@@ -62,24 +64,21 @@ export function StudioPage() {
 
   const [tab, setTab] = useState<'article' | 'novel'>('article');
   const [assessmentOpen, setAssessmentOpen] = useState(false);
+  const [webAiTarget, setWebAiTarget] = useState<WebAiBridgeTarget | null>(null);
 
-  // Vocab calibration state (synced from settings)
   const [profile, setProfile] = useState<VocabProfile>(DEFAULT_VOCAB_PROFILE);
   const [annotateChunks, setAnnotateChunks] = useState(true);
 
-  // Article form
   const [topic, setTopic] = useState('');
   const [articleStyle, setArticleStyle] = useState<ArticleStyle>('story');
   const [articleWords, setArticleWords] = useState(450);
 
-  // Novel form
   const [novelGenre, setNovelGenre] = useState<NovelGenre>('mystery');
   const [novelTitle, setNovelTitle] = useState('');
   const [novelPremise, setNovelPremise] = useState('');
   const [targetChapters, setTargetChapters] = useState(6);
   const [wordsPerChapter, setWordsPerChapter] = useState(500);
 
-  // Creations list expand/continue states
   const [expandedBibleId, setExpandedBibleId] = useState<string | null>(null);
   const [continuingBookId, setContinuingBookId] = useState<string | null>(null);
   const [directionHints, setDirectionHints] = useState<Record<string, string>>({});
@@ -198,12 +197,51 @@ export function StudioPage() {
     saveProfileMutation.mutate(next);
   };
 
+  const handleWebStudioCompleted = (res: StudioWebImportResponse) => {
+    queryClient.invalidateQueries({ queryKey: ['studio-creations'] });
+    queryClient.invalidateQueries({ queryKey: ['books'] });
+    queryClient.invalidateQueries({ queryKey: ['book', res.book.id] });
+
+    const phraseNote =
+      res.usedReviewPhrases.length > 0
+        ? `（已融入复习词组：${res.usedReviewPhrases.join('、')}）`
+        : '';
+
+    if (res.kind === 'article') {
+      setTopic('');
+      setFeedback({
+        type: 'ok',
+        text: `已导入《${res.book.title}》（${res.book.wordCount} 词）${phraseNote}`,
+        bookId: res.book.id,
+        chapterIndex: res.chapterIndex
+      });
+    } else if (res.kind === 'novel_create') {
+      setNovelTitle('');
+      setNovelPremise('');
+      setFeedback({
+        type: 'ok',
+        text: `连载小说《${res.book.title}》第 1 章及 Story Bible 已导入完成！${phraseNote}`,
+        bookId: res.book.id,
+        chapterIndex: res.chapterIndex
+      });
+    } else {
+      setDirectionHints((prev) => ({ ...prev, [res.book.id]: '' }));
+      setFeedback({
+        type: 'ok',
+        text: `《${res.book.title}》已续写至第 ${res.chapterIndex + 1} 章！${phraseNote}`,
+        bookId: res.book.id,
+        chapterIndex: res.chapterIndex
+      });
+    }
+
+    setWebAiTarget(null);
+  };
+
   const creations = creationsQuery.data?.creations ?? [];
   const isGenerating = generateArticleMutation.isPending || createNovelMutation.isPending;
 
   return (
     <div className="space-y-7 pb-12">
-      {/* Header */}
       <header className="space-y-1.5">
         <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">AI 分级文章与连载小说工坊</h1>
         <p className="text-sm text-secondary">
@@ -211,7 +249,6 @@ export function StudioPage() {
         </p>
       </header>
 
-      {/* Top Vocabulary Calibration Card */}
       <section className="surface-card rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -278,9 +315,7 @@ export function StudioPage() {
         </div>
       </section>
 
-      {/* Main Generator Card */}
       <section className="surface-card rounded-2xl p-6 space-y-5">
-        {/* Mode Switcher */}
         <div
           className="grid grid-cols-2 gap-1.5 p-1 rounded-xl max-w-md"
           style={{ backgroundColor: 'var(--bg-subtle)' }}
@@ -431,23 +466,54 @@ export function StudioPage() {
               </label>
             </div>
 
-            <button
-              type="submit"
-              disabled={isGenerating || !topic.trim()}
-              className="btn-primary py-2.5 px-6"
-            >
-              {generateArticleMutation.isPending ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>AI 正在按 {profile.cefrLevel} 难度创作并标注意群...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-4 h-4" />
-                  <span>生成分级文章并加入书架</span>
-                </>
-              )}
-            </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="submit"
+                disabled={isGenerating || !topic.trim()}
+                className="btn-primary py-2.5 px-6"
+              >
+                {generateArticleMutation.isPending ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>AI 正在按 {profile.cefrLevel} 难度创作并标注意群...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    <span>生成分级文章并加入书架</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={isGenerating || !topic.trim()}
+                onClick={() => {
+                  setFeedback(null);
+                  setWebAiTarget({
+                    type: 'studio',
+                    task: {
+                      kind: 'article',
+                      params: {
+                        topic: topic.trim(),
+                        style: articleStyle,
+                        wordCount: articleWords,
+                        cefrLevel: profile.cefrLevel,
+                        vocabSize: profile.vocabSize,
+                        targetUnknownRatio: profile.targetUnknownRatio,
+                        includeReviewPhrases: profile.includeReviewPhrases,
+                        annotateChunks
+                      }
+                    },
+                    onCompleted: handleWebStudioCompleted
+                  });
+                }}
+                className="btn-secondary py-2.5 px-5"
+              >
+                <Sparkles className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
+                <span>网页 AI 免 Key 生成</span>
+              </button>
+            </div>
           </form>
         ) : (
           <form
@@ -564,7 +630,7 @@ export function StudioPage() {
               <span>自动为第一章完成意群切分与词组标注（生成即可直接意群阅读）</span>
             </label>
 
-            <div>
+            <div className="flex flex-wrap items-center gap-2.5">
               <button type="submit" disabled={isGenerating} className="btn-primary py-2.5 px-6">
                 {createNovelMutation.isPending ? (
                   <>
@@ -578,11 +644,41 @@ export function StudioPage() {
                   </>
                 )}
               </button>
+
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => {
+                  setFeedback(null);
+                  setWebAiTarget({
+                    type: 'studio',
+                    task: {
+                      kind: 'novel_create',
+                      params: {
+                        genre: novelGenre,
+                        title: novelTitle.trim(),
+                        premise: novelPremise.trim(),
+                        targetChapters,
+                        wordsPerChapter,
+                        cefrLevel: profile.cefrLevel,
+                        vocabSize: profile.vocabSize,
+                        targetUnknownRatio: profile.targetUnknownRatio,
+                        includeReviewPhrases: profile.includeReviewPhrases,
+                        annotateChunks
+                      }
+                    },
+                    onCompleted: handleWebStudioCompleted
+                  });
+                }}
+                className="btn-secondary py-2.5 px-5"
+              >
+                <Sparkles className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
+                <span>网页 AI 免 Key 创建</span>
+              </button>
             </div>
           </form>
         )}
 
-        {/* Feedback Banner */}
         {feedback && (
           <div
             className={`rounded-xl p-4 border flex flex-wrap items-center justify-between gap-3 text-xs ${
@@ -624,7 +720,6 @@ export function StudioPage() {
         )}
       </section>
 
-      {/* Creations & Serialized Novels Shelf */}
       <section className="space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-bold m-0">我的 AI 创作与连载（{creations.length}）</h2>
@@ -717,7 +812,6 @@ export function StudioPage() {
                     </div>
                   </div>
 
-                  {/* Story Bible Collapsible Panel */}
                   {isNovel && bible && isExpanded && (
                     <div
                       className="rounded-xl p-4 border space-y-2.5 text-xs"
@@ -758,7 +852,6 @@ export function StudioPage() {
                     </div>
                   )}
 
-                  {/* Quick Next Chapter Continuation Strip */}
                   {isNovel && bible && (
                     <div
                       className="rounded-xl p-3.5 border space-y-2.5"
@@ -806,29 +899,55 @@ export function StudioPage() {
                           placeholder="留空按大纲自然推进，或输入你想看的剧情转折..."
                           className="input-editorial py-1.5 text-xs flex-1"
                         />
-                        <button
-                          type="button"
-                          disabled={isContinuing}
-                          onClick={() =>
-                            continueNovelMutation.mutate({
-                              bookId: item.id,
-                              directionHint: hint
-                            })
-                          }
-                          className="btn-primary py-1.5 px-4 text-xs shrink-0"
-                        >
-                          {isContinuing ? (
-                            <>
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              <span>正在续写第 {item.totalChapters + 1} 章...</span>
-                            </>
-                          ) : (
-                            <>
-                              <Wand2 className="w-3.5 h-3.5" />
-                              <span>AI 续写第 {item.totalChapters + 1} 章</span>
-                            </>
-                          )}
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isContinuing}
+                            onClick={() =>
+                              continueNovelMutation.mutate({
+                                bookId: item.id,
+                                directionHint: hint
+                              })
+                            }
+                            className="btn-primary py-1.5 px-4 text-xs shrink-0"
+                          >
+                            {isContinuing ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>正在续写第 {item.totalChapters + 1} 章...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Wand2 className="w-3.5 h-3.5" />
+                                <span>AI 续写第 {item.totalChapters + 1} 章</span>
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isContinuing}
+                            onClick={() => {
+                              setFeedback(null);
+                              setWebAiTarget({
+                                type: 'studio',
+                                task: {
+                                  kind: 'novel_continue',
+                                  bookId: item.id,
+                                  params: {
+                                    directionHint: hint,
+                                    annotateChunks
+                                  }
+                                },
+                                onCompleted: handleWebStudioCompleted
+                              });
+                            }}
+                            className="btn-secondary py-1.5 px-3 text-xs shrink-0"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                            <span>网页 AI 续写</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -839,12 +958,13 @@ export function StudioPage() {
         )}
       </section>
 
-      {/* 2-Minute Vocab Quick Assessment Modal */}
       <VocabAssessmentModal
         open={assessmentOpen}
         onClose={() => setAssessmentOpen(false)}
         onApplied={(updatedProfile) => setProfile(updatedProfile)}
       />
+
+      <WebAiBridgeModal target={webAiTarget} onClose={() => setWebAiTarget(null)} />
     </div>
   );
 }

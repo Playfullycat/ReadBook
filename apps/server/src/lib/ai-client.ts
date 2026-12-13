@@ -1,4 +1,5 @@
 import type { AiTestResult } from '@readbook/shared';
+import { safeOutboundFetch } from './url-guard.js';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -14,6 +15,9 @@ export interface ChatCompletionOptions {
   maxTokens?: number;
   timeoutMs?: number;
   responseFormatJson?: boolean;
+  mirrorSystemPrompt?: boolean;
+  allowPrivateNetwork?: boolean;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
 
@@ -35,13 +39,10 @@ export function buildChatCompletionsUrl(baseUrl: string): string {
   }
   try {
     const u = new URL(cleaned);
-    // If user entered a bare domain like https://aihub.dog without /v1, normalize to /v1/chat/completions
     if (!u.pathname || u.pathname === '/') {
       return `${cleaned}/v1/chat/completions`;
     }
-  } catch {
-    // Fall through to standard append
-  }
+  } catch {}
   return `${cleaned}/chat/completions`;
 }
 
@@ -83,7 +84,16 @@ export async function createChatCompletion(
   const endpoint = buildChatCompletionsUrl(options.baseUrl);
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? 45000;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort();
+    else options.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const startedAt = Date.now();
 
   try {
@@ -94,10 +104,8 @@ export async function createChatCompletion(
       headers.Authorization = `Bearer ${options.apiKey.trim()}`;
     }
 
-    const effectiveMessages = buildRelaySafeMessages(
-      options.messages,
-      Boolean(options.responseFormatJson)
-    );
+    const shouldMirror = options.mirrorSystemPrompt ?? Boolean(options.responseFormatJson);
+    const effectiveMessages = buildRelaySafeMessages(options.messages, shouldMirror);
 
     const body: Record<string, unknown> = {
       model: options.model,
@@ -111,12 +119,17 @@ export async function createChatCompletion(
       body.response_format = { type: 'json_object' };
     }
 
-    const response = await fetchFn(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
+    const response = await safeOutboundFetch(
+      fetchFn,
+      endpoint,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal
+      },
+      { allowPrivateNetwork: options.allowPrivateNetwork ?? true }
+    );
 
     const latencyMs = Date.now() - startedAt;
     const rawText = await response.text();
@@ -131,7 +144,6 @@ export async function createChatCompletion(
       } catch {
         // Keep rawText slice
       }
-      // Some OpenAI-compatible relays/models reject response_format: json_object
       if (
         options.responseFormatJson &&
         (response.status === 400 || response.status === 422) &&
@@ -140,24 +152,42 @@ export async function createChatCompletion(
         clearTimeout(timer);
         return createChatCompletion({
           ...options,
-          responseFormatJson: false
+          responseFormatJson: false,
+          mirrorSystemPrompt: shouldMirror
         });
       }
       throw new Error(`HTTP ${response.status}: ${detail}`);
     }
 
-    const data = JSON.parse(rawText) as {
+    let data: {
       model?: string;
-      choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
+      choices?: Array<{
+        finish_reason?: string;
+        message?: { content?: string | Array<{ type?: string; text?: string }> };
+      }>;
       usage?: {
         prompt_tokens?: number;
         completion_tokens?: number;
         total_tokens?: number;
       };
     };
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      throw new Error(`模型接口返回了非 JSON 响应: ${rawText.slice(0, 160)}`);
+    }
 
     const choice = data.choices?.[0];
-    const content = choice?.message?.content?.trim();
+    const rawContent = choice?.message?.content;
+    const content =
+      typeof rawContent === 'string'
+        ? rawContent.trim()
+        : Array.isArray(rawContent)
+          ? rawContent
+              .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+              .join('')
+              .trim()
+          : '';
     if (!content) {
       if (choice?.finish_reason === 'length') {
         throw new Error('模型输出因 max_tokens 长度上限被截断（思考 Token 耗尽）');
@@ -179,6 +209,9 @@ export async function createChatCompletion(
     };
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
+      if (!timedOut && options.signal?.aborted) {
+        throw new Error('请求已取消');
+      }
       throw new Error(`请求超时（>${timeoutMs}ms），请检查网络或调大超时时间`);
     }
     if (err instanceof TypeError && /fetch failed/i.test(err.message)) {
@@ -190,6 +223,9 @@ export async function createChatCompletion(
     throw err;
   } finally {
     clearTimeout(timer);
+    if (options.signal) {
+      options.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -198,6 +234,7 @@ export async function testAiConnection(params: {
   apiKey?: string;
   model: string;
   timeoutMs?: number;
+  allowPrivateNetwork?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<AiTestResult> {
   const startedAt = Date.now();
@@ -209,6 +246,7 @@ export async function testAiConnection(params: {
       timeoutMs: Math.min(params.timeoutMs ?? 20000, 30000),
       maxTokens: 512,
       temperature: 0,
+      allowPrivateNetwork: params.allowPrivateNetwork,
       messages: [
         { role: 'system', content: 'Reply concisely with OK and a 3-word English phrase.' },
         { role: 'user', content: 'Ping' }

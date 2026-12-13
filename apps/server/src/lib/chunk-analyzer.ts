@@ -1,5 +1,6 @@
 import {
   joinTokens,
+  type ActivePreprocessMode,
   type PreprocessMode,
   type SentenceChunk,
   type SentenceGrammar,
@@ -8,7 +9,7 @@ import {
 import { createChatCompletion, type ChatMessage } from './ai-client.js';
 import { detectLocalPhrasesInTokens } from './local-phrases.js';
 
-export type ActivePreprocessMode = Exclude<PreprocessMode, 'none'>;
+export type { ActivePreprocessMode };
 
 export interface SentenceToAnalyze {
   id: string;
@@ -39,7 +40,7 @@ export function meetsAnalysisLevel(
 }
 
 const PUNCT_ONLY = /^[\p{P}\p{S}]+$/u;
-const LEADING_OPEN_PUNCT = /^[([{"“‘«]+$/;
+const LEADING_OPEN_PUNCT = /^[([{“‘«]+$/;
 
 function normalizeWord(token: string): string {
   return token
@@ -56,29 +57,104 @@ function splitWordsFromText(text: string): string[] {
     .filter(Boolean);
 }
 
-/**
- * Strips <think> blocks and markdown code fences, then extracts JSON payload safely.
- */
-export function extractJsonObject<T>(raw: string): T {
-  let cleaned = raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .trim();
+function isRawSentenceObject(item: unknown): item is RawAiSentenceResult {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  return (
+    'c' in item ||
+    'chunks' in item ||
+    'p' in item ||
+    'phrases' in item ||
+    't' in item ||
+    'translation' in item ||
+    'g' in item ||
+    'grammar' in item
+  );
+}
 
-  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch) {
-    cleaned = fenceMatch[1].trim();
-  }
+function collectJsonCandidates(raw: string): string[] {
+  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const candidates: string[] = [];
 
-  try {
-    return JSON.parse(cleaned) as T;
-  } catch {
-    const firstBrace = cleaned.indexOf('{');
-    const lastBrace = cleaned.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRegex.exec(withoutThink)) !== null) {
+    if (match[1]?.trim()) {
+      candidates.push(match[1].trim());
     }
-    throw new Error('AI 返回内容不是合法 JSON');
   }
+  candidates.push(withoutThink);
+
+  const firstBrace = withoutThink.indexOf('{');
+  const lastBrace = withoutThink.lastIndexOf('}');
+  const braceSlice =
+    firstBrace >= 0 && lastBrace > firstBrace
+      ? withoutThink.slice(firstBrace, lastBrace + 1)
+      : null;
+
+  const firstBracket = withoutThink.indexOf('[');
+  const lastBracket = withoutThink.lastIndexOf(']');
+  const bracketSlice =
+    firstBracket >= 0 && lastBracket > firstBracket
+      ? withoutThink.slice(firstBracket, lastBracket + 1)
+      : null;
+
+  if (braceSlice && bracketSlice) {
+    if (firstBracket < firstBrace) {
+      candidates.push(bracketSlice, braceSlice);
+    } else {
+      candidates.push(braceSlice, bracketSlice);
+    }
+  } else if (braceSlice) {
+    candidates.push(braceSlice);
+  } else if (bracketSlice) {
+    candidates.push(bracketSlice);
+  }
+
+  return candidates;
+}
+
+export function extractJsonObject<T>(raw: string): T {
+  for (const candidate of collectJsonCandidates(raw)) {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as T;
+      }
+    } catch {}
+  }
+
+  throw new Error('AI 返回内容不是合法 JSON 对象');
+}
+
+function extractRawSentenceArray(raw: string): RawAiSentenceResult[] {
+  for (const candidate of collectJsonCandidates(raw)) {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (Array.isArray(parsed)) {
+        const valid = parsed.filter(isRawSentenceObject);
+        if (valid.length > 0) {
+          return valid;
+        }
+        continue;
+      }
+      if (parsed && typeof parsed === 'object') {
+        const obj = parsed as { s?: unknown; sentences?: unknown };
+        const list = Array.isArray(obj.s)
+          ? obj.s
+          : Array.isArray(obj.sentences)
+            ? obj.sentences
+            : null;
+        if (list) {
+          const valid = list.filter(isRawSentenceObject);
+          if (list.length === 0 || valid.length > 0) {
+            return valid;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  throw new Error('AI 响应缺少 s/sentences 数组或有效的意群分析 JSON');
 }
 
 interface RawAiChunk {
@@ -177,10 +253,6 @@ function normalizeRawPhrases(entries: RawPhraseEntry[] | undefined): RawAiPhrase
   });
 }
 
-/**
- * Aligns AI-proposed semantic chunks onto the exact token array [0..tokens.length-1],
- * guaranteeing contiguous, gap-free, non-overlapping coverage with zero dropped words.
- */
 export function alignChunksToTokens(
   tokens: string[],
   rawChunks: RawAiChunk[] | undefined
@@ -233,7 +305,6 @@ export function alignChunksToTokens(
         ) {
           scan++;
         } else {
-          // Allow slight morphological/punctuation divergence within short lookahead
           let foundAhead = -1;
           for (let look = scan + 1; look <= Math.min(scan + 2, tokens.length - 1); look++) {
             if (normalizeWord(tokens[look]) === expectedWords[matched]) {
@@ -255,7 +326,6 @@ export function alignChunksToTokens(
       }
     }
 
-    // Fallback to AI's numeric [end] index if text match was inconclusive
     if (
       end < start &&
       typeof raw.end === 'number' &&
@@ -270,8 +340,6 @@ export function alignChunksToTokens(
       continue;
     }
 
-    // Absorb trailing punctuation (comma, period, closing quote) into current chunk,
-    // but leave opening quotes/brackets for the next chunk.
     while (
       end + 1 < tokens.length &&
       PUNCT_ONLY.test(tokens[end + 1]) &&
@@ -293,7 +361,6 @@ export function alignChunksToTokens(
     return [{ start: 0, end: tokens.length - 1 }];
   }
 
-  // Ensure last chunk covers to final token
   if (aligned[aligned.length - 1].end < tokens.length - 1) {
     aligned[aligned.length - 1].end = tokens.length - 1;
   }
@@ -301,10 +368,6 @@ export function alignChunksToTokens(
   return aligned;
 }
 
-/**
- * Aligns AI-extracted phrases onto exact token index spans and supplements
- * any high-frequency local collocations that do not overlap with AI spans.
- */
 export function alignPhrasesToTokens(
   tokens: string[],
   rawPhrases: RawAiPhrase[] | undefined,
@@ -331,7 +394,6 @@ export function alignPhrasesToTokens(
 
         while (tIdx < tokens.length && pIdx < phraseWords.length) {
           if (!normTokens[tIdx]) {
-            // Skip punctuation between words inside phrase unless it's terminal
             if (/[.?!;]/.test(tokens[tIdx])) break;
             tIdx++;
             continue;
@@ -379,7 +441,6 @@ export function alignPhrasesToTokens(
     }
   }
 
-  // Deduplicate overlapping AI phrases (prefer longer spans)
   candidates.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
   const accepted: SentencePhrase[] = [];
   const used = new Array<boolean>(tokens.length).fill(false);
@@ -398,7 +459,6 @@ export function alignPhrasesToTokens(
     }
   }
 
-  // Supplement with local high-frequency collocations if they don't collide with AI spans
   if (includeLocalSupplement) {
     const localMatches = detectLocalPhrasesInTokens(tokens);
     for (const lp of localMatches) {
@@ -419,9 +479,6 @@ export function alignPhrasesToTokens(
   return accepted.sort((a, b) => a.start - b.start);
 }
 
-/**
- * Deterministic clause/phrase fallback chunker used only if an offline fallback is explicitly requested.
- */
 export function buildLocalFallbackAnalysis(sentence: SentenceToAnalyze): AnalyzedSentencePayload {
   const tokens = sentence.tokens;
   const phrases = detectLocalPhrasesInTokens(tokens);
@@ -486,7 +543,7 @@ export function buildLocalFallbackAnalysis(sentence: SentenceToAnalyze): Analyze
 }
 
 export function buildBatchAnalysisMessages(
-  sentences: SentenceToAnalyze[],
+  sentences: Array<SentenceToAnalyze & { promptId?: string }>,
   mode: ActivePreprocessMode
 ): ChatMessage[] {
   const includeTranslation = mode === 'standard' || mode === 'deep';
@@ -512,9 +569,8 @@ export function buildBatchAnalysisMessages(
     .filter(Boolean)
     .join('\n');
 
-  // Use short numeric string IDs ("0", "1", ...) instead of 36-char UUIDs to slash token usage and latency
   const userPayload = sentences.map((s, idx) => ({
-    id: String(idx),
+    id: s.promptId ?? String(idx),
     text: s.text
   }));
 
@@ -525,6 +581,166 @@ export function buildBatchAnalysisMessages(
       content: `Analyze these ${sentences.length} sentence(s) (${mode}):\n${JSON.stringify(userPayload)}`
     }
   ];
+}
+
+export function buildWebAiBatchPrompt(
+  sentences: Array<SentenceToAnalyze & { promptId?: string }>,
+  mode: ActivePreprocessMode
+): string {
+  const [sys, usr] = buildBatchAnalysisMessages(sentences, mode);
+  return [
+    sys.content,
+    '',
+    usr.content,
+    '',
+    'IMPORTANT: Keep every sentence "id" unchanged and reply with ONE raw JSON object {"s":[...]} only.'
+  ].join('\n');
+}
+
+function rawItemMatchesSentenceWords(raw: RawAiSentenceResult, sent: SentenceToAnalyze): boolean {
+  const chunks = normalizeRawChunks(raw.c ?? raw.chunks);
+  const chunkWords = (chunks ?? []).flatMap((ch) => (ch.text ? splitWordsFromText(ch.text) : []));
+  if (chunkWords.length === 0) return true;
+  const sentWords = new Set(sent.tokens.map(normalizeWord).filter(Boolean));
+  if (sentWords.size === 0) return true;
+  let hits = 0;
+  for (const w of chunkWords) {
+    if (sentWords.has(w)) hits += 1;
+  }
+  return hits >= Math.ceil(chunkWords.length * 0.6);
+}
+
+export function parseBatchAnalysisResponse(
+  rawContent: string,
+  sentences: Array<SentenceToAnalyze & { promptId?: string }>,
+  options?: { allowIndexFallback?: boolean }
+): {
+  matched: Map<string, AnalyzedSentencePayload>;
+  missing: SentenceToAnalyze[];
+} {
+  if (sentences.length === 0) {
+    return { matched: new Map(), missing: [] };
+  }
+
+  const parsed = extractRawSentenceArray(rawContent);
+  const allowIndexFallback = options?.allowIndexFallback ?? true;
+
+  const promptIdToSentence = new Map<string, SentenceToAnalyze>();
+  const uuidToSentence = new Map<string, SentenceToAnalyze>();
+  sentences.forEach((s, idx) => {
+    promptIdToSentence.set(s.promptId ?? String(idx), s);
+    uuidToSentence.set(s.id, s);
+  });
+
+  const trimmedIds = parsed.map((item) => {
+    const rawId = item.id ?? item.i;
+    return rawId === undefined || rawId === null ? '' : String(rawId).trim();
+  });
+  const nonEmptyIds = trimmedIds.filter((id) => id.length > 0);
+  const allMatchPromptOrUuid =
+    nonEmptyIds.length > 0 &&
+    nonEmptyIds.every((id) => promptIdToSentence.has(id) || uuidToSentence.has(id));
+
+  const numericIds = nonEmptyIds.filter((id) => /^\d+$/.test(id)).map((id) => Number(id));
+  const allNumericUnique =
+    numericIds.length === nonEmptyIds.length &&
+    numericIds.length > 0 &&
+    new Set(numericIds).size === numericIds.length;
+
+  const isUniformOneBased =
+    allowIndexFallback &&
+    !allMatchPromptOrUuid &&
+    allNumericUnique &&
+    !numericIds.includes(0) &&
+    numericIds.every((n) => n >= 1 && n <= sentences.length);
+
+  const isUniformZeroBased =
+    allowIndexFallback &&
+    !allMatchPromptOrUuid &&
+    allNumericUnique &&
+    numericIds.includes(0) &&
+    numericIds.every((n) => n >= 0 && n < sentences.length);
+
+  const hasExplicitPromptIds = sentences.some((s) => s.promptId !== undefined);
+  const byId = new Map<string, RawAiSentenceResult>();
+
+  parsed.forEach((item, idx) => {
+    const strId = trimmedIds[idx];
+    let resolvedId: string | undefined;
+
+    if (strId === '') {
+      if (allowIndexFallback) {
+        const candidate = sentences[idx];
+        if (candidate && (!hasExplicitPromptIds || rawItemMatchesSentenceWords(item, candidate))) {
+          resolvedId = candidate.id;
+        }
+      }
+    } else if (isUniformOneBased) {
+      const candidate = sentences[Number(strId) - 1];
+      if (candidate && (!hasExplicitPromptIds || rawItemMatchesSentenceWords(item, candidate))) {
+        resolvedId = candidate.id;
+      }
+    } else if (isUniformZeroBased) {
+      const candidate = sentences[Number(strId)];
+      if (candidate && (!hasExplicitPromptIds || rawItemMatchesSentenceWords(item, candidate))) {
+        resolvedId = candidate.id;
+      }
+    } else {
+      resolvedId = promptIdToSentence.get(strId)?.id ?? uuidToSentence.get(strId)?.id;
+      if (!resolvedId && allowIndexFallback && !hasExplicitPromptIds && /^\d+$/.test(strId)) {
+        const numericIdx = Number(strId);
+        if (numericIdx >= 0 && numericIdx < sentences.length) {
+          resolvedId = sentences[numericIdx].id;
+        }
+      }
+    }
+
+    if (resolvedId && !byId.has(resolvedId)) {
+      byId.set(resolvedId, item);
+    }
+  });
+
+  const matched = new Map<string, AnalyzedSentencePayload>();
+  const missing: SentenceToAnalyze[] = [];
+
+  for (const sent of sentences) {
+    const raw = byId.get(sent.id);
+    if (!raw) {
+      missing.push(sent);
+      continue;
+    }
+
+    const chunks = alignChunksToTokens(sent.tokens, normalizeRawChunks(raw.c ?? raw.chunks));
+    const phrases = alignPhrasesToTokens(
+      sent.tokens,
+      normalizeRawPhrases(raw.p ?? raw.phrases),
+      true
+    );
+    const rawTrans = raw.t ?? raw.translation;
+    const translation = typeof rawTrans === 'string' && rawTrans.trim() ? rawTrans.trim() : null;
+    const rawGrammar = raw.g ?? raw.grammar;
+    const skeleton = rawGrammar?.sk ?? rawGrammar?.skeleton;
+    const rawPoints = rawGrammar?.pts ?? rawGrammar?.points;
+    const grammar: SentenceGrammar | null =
+      typeof skeleton === 'string' && skeleton.trim()
+        ? {
+            skeleton: skeleton.trim(),
+            points: Array.isArray(rawPoints)
+              ? rawPoints.map((p) => String(p).trim()).filter(Boolean)
+              : []
+          }
+        : null;
+
+    matched.set(sent.id, {
+      id: sent.id,
+      chunks,
+      phrases,
+      translation,
+      grammar
+    });
+  }
+
+  return { matched, missing };
 }
 
 export function isPermanentAiError(err: unknown): boolean {
@@ -604,11 +820,12 @@ export async function analyzeSentencesBatchWithAi(params: {
   const messages = buildBatchAnalysisMessages(sentences, mode);
   const maxTokens = estimateBatchMaxTokens(sentences, mode);
 
-  let parsed: RawAiSentenceResult[];
+  let parsedBatch: {
+    matched: Map<string, AnalyzedSentencePayload>;
+    missing: SentenceToAnalyze[];
+  };
   try {
-    // Multi-sentence batches retry transient 429/502/socket drops with backoff,
-    // but bisect immediately on timeout/JSON-parse issues instead of repeating a large batch.
-    parsed = await withRetry(
+    parsedBatch = await withRetry(
       async () => {
         const completion = await createChatCompletion({
           baseUrl: params.baseUrl,
@@ -622,19 +839,7 @@ export async function analyzeSentencesBatchWithAi(params: {
           fetchImpl: params.fetchImpl
         });
 
-        const json = extractJsonObject<{
-          s?: RawAiSentenceResult[];
-          sentences?: RawAiSentenceResult[];
-        }>(completion.content);
-        const list = Array.isArray(json.s)
-          ? json.s
-          : Array.isArray(json.sentences)
-            ? json.sentences
-            : null;
-        if (!list) {
-          throw new Error('AI 响应缺少 s/sentences 数组');
-        }
-        return list;
+        return parseBatchAnalysisResponse(completion.content, sentences);
       },
       {
         maxGeneralRetries: sentences.length > 1 ? 0 : 2,
@@ -661,71 +866,9 @@ export async function analyzeSentencesBatchWithAi(params: {
     throw err;
   }
 
-  const byId = new Map<string, RawAiSentenceResult>();
-  parsed.forEach((item, idx) => {
-    const rawId = item.id ?? item.i;
-    let resolvedId: string | undefined;
-    if (rawId !== undefined && rawId !== null) {
-      const strId = String(rawId).trim();
-      if (/^\d+$/.test(strId)) {
-        const numericIdx = Number(strId);
-        if (numericIdx >= 0 && numericIdx < sentences.length) {
-          resolvedId = sentences[numericIdx].id;
-        }
-      }
-      if (!resolvedId && sentences.some((s) => s.id === strId)) {
-        resolvedId = strId;
-      }
-    }
-    if (!resolvedId) {
-      resolvedId = sentences[idx]?.id;
-    }
-    if (resolvedId && !byId.has(resolvedId)) {
-      byId.set(resolvedId, item);
-    }
-  });
+  const results = new Map<string, AnalyzedSentencePayload>(parsedBatch.matched);
+  const { missing } = parsedBatch;
 
-  const results = new Map<string, AnalyzedSentencePayload>();
-  const missing: SentenceToAnalyze[] = [];
-
-  for (const sent of sentences) {
-    const raw = byId.get(sent.id);
-    if (!raw) {
-      missing.push(sent);
-      continue;
-    }
-
-    const chunks = alignChunksToTokens(sent.tokens, normalizeRawChunks(raw.c ?? raw.chunks));
-    const phrases = alignPhrasesToTokens(
-      sent.tokens,
-      normalizeRawPhrases(raw.p ?? raw.phrases),
-      true
-    );
-    const rawTrans = raw.t ?? raw.translation;
-    const translation = typeof rawTrans === 'string' && rawTrans.trim() ? rawTrans.trim() : null;
-    const rawGrammar = raw.g ?? raw.grammar;
-    const skeleton = rawGrammar?.sk ?? rawGrammar?.skeleton;
-    const rawPoints = rawGrammar?.pts ?? rawGrammar?.points;
-    const grammar: SentenceGrammar | null =
-      typeof skeleton === 'string' && skeleton.trim()
-        ? {
-            skeleton: skeleton.trim(),
-            points: Array.isArray(rawPoints)
-              ? rawPoints.map((p) => String(p).trim()).filter(Boolean)
-              : []
-          }
-        : null;
-
-    results.set(sent.id, {
-      id: sent.id,
-      chunks,
-      phrases,
-      translation,
-      grammar
-    });
-  }
-
-  // If the AI dropped 1+ sentences from a multi-sentence batch, fetch only the missing ones once
   if (missing.length > 0 && missing.length < sentences.length) {
     try {
       const retryMap = await analyzeSentencesBatchWithAi({
@@ -735,9 +878,7 @@ export async function analyzeSentencesBatchWithAi(params: {
       for (const [k, v] of retryMap.entries()) {
         results.set(k, v);
       }
-    } catch {
-      // Keep the sentences we already succeeded on
-    }
+    } catch {}
   }
 
   return results;

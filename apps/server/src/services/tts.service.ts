@@ -17,6 +17,7 @@ import {
   synthesizeSpeech,
   type TtsSynthesizeOptions
 } from '../lib/tts-client.js';
+import { isSameUrlOrigin } from '../lib/url-guard.js';
 
 interface CacheMeta {
   contentType: string;
@@ -38,6 +39,7 @@ export class TtsService {
   private readonly useDiskCache: boolean;
   private readonly memCache = new Map<string, MemoryCacheEntry>();
   private readonly inflight = new Map<string, Promise<{ audio: Buffer; contentType: string; latencyMs: number }>>();
+  private cacheEpoch = 0;
 
   constructor(
     private readonly settingsService: SettingsService,
@@ -80,10 +82,33 @@ export class TtsService {
       customBodyTemplate: this.pick(overrides.customBodyTemplate?.trim(), base.customBodyTemplate)
     };
 
+    const explicitKey = trimmedKey(overrides.apiKey);
+    const explicitBaseUrl = overrides.baseUrl?.trim();
+
     if (merged.provider === 'openai_compatible' && merged.reuseAiCredentials) {
       const ai = this.settingsService.getAiRuntimeConfig();
-      if (!merged.baseUrl) merged.baseUrl = ai.baseUrl;
-      if (!merged.apiKey) merged.apiKey = ai.apiKey;
+      const customDifferentOrigin =
+        explicitBaseUrl &&
+        explicitBaseUrl !== base.baseUrl &&
+        !isSameUrlOrigin(explicitBaseUrl, ai.baseUrl);
+      if (customDifferentOrigin) {
+        if (!explicitKey && ai.apiKey.length > 0) {
+          throw new Error('更换 TTS 接口地址测试时，请显式填写 API Key 或取消复用 AI 密钥');
+        }
+        merged.baseUrl = explicitBaseUrl;
+        merged.apiKey = explicitKey ?? '';
+      } else {
+        merged.baseUrl = ai.baseUrl;
+        merged.apiKey = explicitKey ?? ai.apiKey;
+      }
+    } else if (
+      (merged.provider === 'openai_compatible' || merged.provider === 'custom_http') &&
+      explicitBaseUrl &&
+      !explicitKey &&
+      base.apiKey.length > 0 &&
+      !isSameUrlOrigin(explicitBaseUrl, base.baseUrl)
+    ) {
+      throw new Error('更换 TTS 接口地址测试时，请重新输入对应的 API Key（或先保存配置）');
     }
 
     return merged;
@@ -127,6 +152,7 @@ export class TtsService {
       customHeaders: cfg.customHeaders,
       customBodyTemplate: cfg.customBodyTemplate,
       timeoutMs,
+      allowPrivateNetwork: this.config.allowPrivateNetworkUrls,
       fetchImpl: this.fetchImpl
     };
   }
@@ -146,6 +172,7 @@ export class TtsService {
             voice: cfg.voice,
             instructions: cfg.instructions,
             customMethod: cfg.customMethod,
+            customHeaders: cfg.customHeaders,
             customBodyTemplate: cfg.customBodyTemplate
           };
 
@@ -207,11 +234,16 @@ export class TtsService {
 
     try {
       fs.mkdirSync(this.config.ttsCacheDir, { recursive: true });
+      const suffix = `${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       const audioPath = path.join(this.config.ttsCacheDir, `${key}.audio`);
       const metaPath = path.join(this.config.ttsCacheDir, `${key}.meta.json`);
-      fs.writeFileSync(audioPath, audio);
+      const tmpAudio = `${audioPath}.${suffix}`;
+      const tmpMeta = `${metaPath}.${suffix}`;
+      fs.writeFileSync(tmpAudio, audio);
+      fs.renameSync(tmpAudio, audioPath);
       const meta: CacheMeta = { contentType, createdAt: Date.now() };
-      fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
+      fs.writeFileSync(tmpMeta, JSON.stringify(meta), 'utf8');
+      fs.renameSync(tmpMeta, metaPath);
       this.pruneDiskCache();
     } catch {
       // Cache write failure should never break live playback
@@ -221,15 +253,18 @@ export class TtsService {
   private pruneDiskCache(): void {
     if (!this.useDiskCache || !fs.existsSync(this.config.ttsCacheDir)) return;
     try {
-      const files = fs
-        .readdirSync(this.config.ttsCacheDir)
-        .filter((f) => f.endsWith('.audio'))
-        .map((f) => {
+      const files: Array<{ key: string; size: number; mtimeMs: number }> = [];
+      for (const f of fs.readdirSync(this.config.ttsCacheDir)) {
+        if (!f.endsWith('.audio')) continue;
+        try {
           const full = path.join(this.config.ttsCacheDir, f);
           const stat = fs.statSync(full);
-          return { key: f.slice(0, -'.audio'.length), size: stat.size, mtimeMs: stat.mtimeMs };
-        })
-        .sort((a, b) => a.mtimeMs - b.mtimeMs);
+          files.push({ key: f.slice(0, -'.audio'.length), size: stat.size, mtimeMs: stat.mtimeMs });
+        } catch {
+          // Ignore concurrently deleted file
+        }
+      }
+      files.sort((a, b) => a.mtimeMs - b.mtimeMs);
 
       let totalBytes = files.reduce((sum, f) => sum + f.size, 0);
       let count = files.length;
@@ -285,8 +320,11 @@ export class TtsService {
     // Deduplicate concurrent identical requests (e.g. prefetch + click on the same sentence)
     let pending = this.inflight.get(cacheKey);
     if (!pending) {
+      const startedEpoch = this.cacheEpoch;
       pending = synthesizeSpeech(this.toSynthOptions(remote, input.text)).then((res) => {
-        this.writeCache(cacheKey, res.audio, res.contentType);
+        if (this.cacheEpoch === startedEpoch) {
+          this.writeCache(cacheKey, res.audio, res.contentType);
+        }
         return res;
       });
       this.inflight.set(cacheKey, pending);
@@ -304,17 +342,28 @@ export class TtsService {
 
   async testConnection(input: TtsTestRequestInput): Promise<TtsTestResult> {
     const stored = this.settingsService.getTtsRuntimeConfig();
-    const effective = this.resolveEffectiveConfig(stored, input);
     const startedAt = Date.now();
+    let effective: TtsRuntimeConfig;
+    try {
+      effective = this.resolveEffectiveConfig(stored, input);
+    } catch (err) {
+      return {
+        ok: false,
+        provider: input.provider ?? stored.provider,
+        latencyMs: Date.now() - startedAt,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
 
     if (effective.provider === 'browser') {
       return { ok: true, provider: 'browser', latencyMs: 0 };
     }
 
     try {
-      const result = await synthesizeSpeech(
-        this.toSynthOptions(effective as RemoteTtsConfig, input.text, 20000)
-      );
+      const result = await synthesizeSpeech({
+        ...this.toSynthOptions(effective as RemoteTtsConfig, input.text, 20000),
+        allowPrivateNetwork: this.config.allowPrivateNetworkUrls
+      });
       return {
         ok: true,
         provider: effective.provider,
@@ -377,6 +426,7 @@ export class TtsService {
   }
 
   clearCache(): { clearedFiles: number } {
+    this.cacheEpoch += 1;
     let clearedFiles = 0;
     if (this.memCache.size > 0) {
       clearedFiles += this.memCache.size;

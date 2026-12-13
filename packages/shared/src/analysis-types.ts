@@ -6,6 +6,8 @@ import type {
 } from './types.js';
 import type { SentenceRecord } from './book-types.js';
 
+export type ActivePreprocessMode = Exclude<PreprocessMode, 'none'>;
+
 export type PreprocessScope = 'all' | 'first_n' | 'chapters';
 
 export type PreprocessJobStatus =
@@ -64,4 +66,37 @@ export interface PhraseLookupResponse {
   sentenceGrammar?: SentenceGrammar | null;
   source: 'preprocessed' | 'phrase_cache' | 'ai_live' | 'local_fallback';
   latencyMs: number;
+}
+
+export interface WebAiPromptPacket {
+  packetIndex: number;
+  packetCount: number;
+  sentenceIds: string[];
+  sentenceOrdinals: number[];
+  sentenceCount: number;
+  prompt: string;
+}
+
+export interface ChapterWebPromptResponse {
+  bookId: string;
+  bookTitle: string;
+  chapterId: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  mode: ActivePreprocessMode;
+  onlyPending: boolean;
+  totalSentencesInChapter: number;
+  targetSentenceCount: number;
+  packets: WebAiPromptPacket[];
+}
+
+export interface ChapterWebImportResponse {
+  bookId: string;
+  chapterIndex: number;
+  mode: ActivePreprocessMode;
+  importedCount: number;
+  requestedCount: number;
+  remainingPendingInChapter: number;
+  totalSentencesInChapter: number;
+  chapterStatus: string;
 }

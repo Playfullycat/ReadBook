@@ -66,18 +66,27 @@ function decodeHtmlEntities(input: string): string {
   return input
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
       const code = parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
     })
     .replace(/&#(\d+);/g, (_, dec) => {
       const code = parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
     })
     .replace(/&([a-zA-Z]+);/g, (full, name) => named[name.toLowerCase()] ?? full);
 }
 
 function resolveZipPath(baseDir: string, href: string): string {
   const withoutHash = href.split('#')[0];
-  const decoded = decodeURIComponent(withoutHash);
+  let decoded = withoutHash;
+  try {
+    decoded = decodeURIComponent(withoutHash);
+  } catch {
+    decoded = withoutHash;
+  }
   const joined = baseDir ? path.posix.join(baseDir, decoded) : decoded;
   return path.posix.normalize(joined).replace(/^\/+/, '');
 }
@@ -109,8 +118,8 @@ function extractHtmlChapterContent(html: string): { heading: string | null; para
   // Convert block boundaries to newlines
   const withBreaks = body
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(?:p|div|h[1-6]|li|blockquote|section|article|tr|dd|dt)>/gi, '\n\n')
-    .replace(/<(?:p|div|h[1-6]|li|blockquote)[^>]*>/gi, '\n');
+    .replace(/<\/(?:p|div|h[1-6]|li|blockquote|section|article|tr|td|th|caption|figcaption|dd|dt)>/gi, '\n\n')
+    .replace(/<(?:p|div|h[1-6]|li|blockquote|td|th)[^>]*>/gi, '\n');
 
   const stripped = decodeHtmlEntities(withBreaks.replace(/<[^>]+>/g, ''));
 

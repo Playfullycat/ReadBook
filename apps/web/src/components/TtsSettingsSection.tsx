@@ -605,6 +605,15 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
     ...overrides
   });
 
+  useEffect(() => {
+    return () => {
+      const snap = ttsPlayer.getSnapshot();
+      if (snap.activeId?.startsWith('settings:') || snap.activeId?.startsWith('voice:')) {
+        ttsPlayer.stop();
+      }
+    };
+  }, []);
+
   const previewRemote = async (previewId: string, overrides: Partial<TtsTestRequestInput> = {}) => {
     if (isActive(ttsPlayer.getSnapshot(), previewId)) {
       ttsPlayer.stop();
@@ -612,14 +621,26 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
     }
     ttsPlayer.markPreviewLoading(previewId, '正在合成试听...');
     setTestResult(null);
-    const res = await api.testTtsConnection(buildTestPayload(overrides));
-    setTestResult(res);
-    if (res.ok && res.audioBase64) {
-      const ct = res.contentType || 'audio/mpeg';
-      setLastAudioSrc(`data:${ct};base64,${res.audioBase64}`);
+    try {
+      const res = await api.testTtsConnection(buildTestPayload(overrides));
       if (ttsPlayer.getSnapshot().activeId !== previewId) return;
-      await ttsPlayer.playBase64Audio(res.audioBase64, ct, previewId);
-    } else {
+      setTestResult(res);
+      if (res.ok && res.audioBase64) {
+        const ct = res.contentType || 'audio/mpeg';
+        setLastAudioSrc(`data:${ct};base64,${res.audioBase64}`);
+        await ttsPlayer.playBase64Audio(res.audioBase64, ct, previewId);
+      } else {
+        ttsPlayer.clearPreviewLoading(previewId);
+      }
+    } catch (err) {
+      if (ttsPlayer.getSnapshot().activeId === previewId) {
+        setTestResult({
+          ok: false,
+          provider: overrides.provider ?? draft.provider,
+          latencyMs: 0,
+          error: err instanceof Error ? err.message : '试听网络请求失败'
+        });
+      }
       ttsPlayer.clearPreviewLoading(previewId);
     }
   };

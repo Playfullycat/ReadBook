@@ -1,21 +1,28 @@
 import crypto from 'node:crypto';
+import type { Context } from 'hono';
+import { deleteCookie, setCookie } from 'hono/cookie';
+import type { ServerConfig } from '../config.js';
 
 export const SESSION_COOKIE_NAME = 'readbook_session';
-const SESSION_TTL_SEC = 60 * 60 * 24 * 14; // 14 days
+export const SESSION_TTL_SEC = 60 * 60 * 24 * 14;
 
 interface SessionPayload {
   exp: number;
   fp: string;
 }
 
-export function computePasswordFingerprint(passwordVerifier: string): string {
-  return crypto.createHash('sha256').update(passwordVerifier).digest('hex').slice(0, 16);
+export function computePasswordFingerprint(appSecret: string, passwordVerifier: string): string {
+  return crypto
+    .createHmac('sha256', appSecret)
+    .update(passwordVerifier, 'utf8')
+    .digest('hex')
+    .slice(0, 16);
 }
 
 export function createSessionToken(appSecret: string, passwordVerifier: string): string {
   const payload: SessionPayload = {
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC,
-    fp: computePasswordFingerprint(passwordVerifier)
+    fp: computePasswordFingerprint(appSecret, passwordVerifier)
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const signature = crypto
@@ -52,8 +59,42 @@ export function verifySessionToken(
     if (typeof parsed.exp !== 'number' || parsed.exp < Math.floor(Date.now() / 1000)) {
       return false;
     }
-    return parsed.fp === computePasswordFingerprint(passwordVerifier);
+    const expectedFp = Buffer.from(computePasswordFingerprint(appSecret, passwordVerifier), 'utf8');
+    const actualFp = Buffer.from(String(parsed.fp || ''), 'utf8');
+    return actualFp.length === expectedFp.length && crypto.timingSafeEqual(actualFp, expectedFp);
   } catch {
     return false;
   }
+}
+
+export function isHttpsRequest(c: Context, config: ServerConfig): boolean {
+  try {
+    if (new URL(c.req.url).protocol === 'https:') {
+      return true;
+    }
+  } catch {}
+  if (config.trustProxy) {
+    const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+    if (proto === 'https') return true;
+  }
+  return false;
+}
+
+export function setSessionCookie(c: Context, token: string, config: ServerConfig): void {
+  setCookie(c, SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: 'Lax',
+    secure: isHttpsRequest(c, config),
+    path: '/',
+    maxAge: SESSION_TTL_SEC
+  });
+}
+
+export function clearSessionCookie(c: Context, config: ServerConfig): void {
+  deleteCookie(c, SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: 'Lax',
+    secure: isHttpsRequest(c, config),
+    path: '/'
+  });
 }

@@ -136,7 +136,9 @@ export function createBooksRoutes(
   });
 
   app.delete('/:bookId', (c) => {
-    const deleted = bookService.deleteBook(c.req.param('bookId'));
+    const bookId = c.req.param('bookId');
+    preprocessService?.cancelJobsForBook(bookId);
+    const deleted = bookService.deleteBook(bookId);
     if (!deleted) {
       return c.json({ error: '书籍不存在' }, 404);
     }
@@ -152,7 +154,8 @@ export function createBooksRoutes(
       status: 200,
       headers: {
         'Content-Type': cover.contentType,
-        'Cache-Control': 'public, max-age=86400'
+        'Cache-Control': 'private, max-age=86400',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'"
       }
     });
   });

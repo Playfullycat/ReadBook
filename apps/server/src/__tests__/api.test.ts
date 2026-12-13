@@ -232,7 +232,11 @@ describe('Core Stage 1 APIs', () => {
       expect(swRes.headers.get('cache-control')).toBe('no-cache');
       expect(swRes.headers.get('service-worker-allowed')).toBe('/');
       const swText = await swRes.text();
-      expect(swText).toContain('readbook-shell-v1');
+      expect(swText).toContain('readbook-shell-v2');
+
+      // Missing hashed /assets/* chunks after an upgrade must return 404, never SPA index.html
+      const missingAssetRes = await app.request('/assets/old-chunk-deadbeef.js');
+      expect(missingAssetRes.status).toBe(404);
     } finally {
       dbCtx.close();
     }

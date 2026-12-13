@@ -1,14 +1,20 @@
 import { Hono } from 'hono';
 import {
   analyzeSentenceSchema,
+  chapterWebImportSchema,
+  chapterWebPromptSchema,
   critiqueChunksSchema,
   phraseLookupSchema,
   saveUserChunksSchema,
   switchChunkSourceSchema
 } from '@readbook/shared';
 import type { AnalysisService } from '../services/analysis.service.js';
+import type { PreprocessService } from '../services/preprocess.service.js';
 
-export function createAnalysisRoutes(analysisService: AnalysisService): Hono {
+export function createAnalysisRoutes(
+  analysisService: AnalysisService,
+  preprocessService?: PreprocessService
+): Hono {
   const app = new Hono();
 
   app.post('/sentence/:sentenceId', async (c) => {
@@ -104,6 +110,43 @@ export function createAnalysisRoutes(analysisService: AnalysisService): Hono {
       const message = err instanceof Error ? err.message : '词组查询失败';
       const status = message.includes('不存在') ? 404 : 400;
       return c.json({ error: message }, status);
+    }
+  });
+
+  app.post('/web-prompt', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = chapterWebPromptSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message || '提示词生成参数无效' }, 400);
+    }
+
+    try {
+      const result = analysisService.buildChapterWebPrompt(parsed.data);
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '生成章节网页 AI 提示词失败';
+      return c.json({ error: message }, message.includes('不存在') ? 404 : 400);
+    }
+  });
+
+  app.post('/web-import', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = chapterWebImportSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message || '导入参数无效' }, 400);
+    }
+
+    try {
+      const result = analysisService.importChapterWebResponse(parsed.data);
+      preprocessService?.notifyChapterUpdated(
+        result.bookId,
+        result.chapterIndex,
+        result.chapterStatus
+      );
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '导入章节网页 AI 结果失败';
+      return c.json({ error: message }, message.includes('不存在') ? 404 : 400);
     }
   });
 

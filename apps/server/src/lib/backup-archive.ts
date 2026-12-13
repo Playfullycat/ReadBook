@@ -215,9 +215,14 @@ export async function inspectAndExtractBackupArchive(
   }
 
   const dbBuffer = await dbEntry.async('nodebuffer');
+  const MAX_EXTRACTED_BYTES = 512 * 1024 * 1024;
+  const MAX_BOOK_ENTRIES = 5000;
+  if (dbBuffer.byteLength > MAX_EXTRACTED_BYTES) {
+    throw new Error('备份数据库体积超过安全上限 (512MB)');
+  }
   const actualHash = sha256Hex(dbBuffer);
-  if (manifest.dbSha256 && actualHash !== manifest.dbSha256) {
-    throw new Error('数据库校验失败（SHA-256 不匹配），备份文件可能已损坏');
+  if (!manifest.dbSha256 || actualHash !== manifest.dbSha256) {
+    throw new Error('数据库校验失败（SHA-256 缺失或不匹配），备份文件可能已损坏');
   }
 
   // Validate SQLite integrity & core tables in an isolated temp file
@@ -250,15 +255,30 @@ export async function inspectAndExtractBackupArchive(
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  // Extract book resource files safely (preventing path traversal)
   const bookFiles: Array<{ relPath: string; data: Buffer }> = [];
+  let totalBytes = dbBuffer.byteLength;
   for (const [entryName, entry] of Object.entries(zip.files)) {
     if (entry.dir || !entryName.startsWith('books/')) continue;
-    const relPath = path.posix.normalize(entryName.slice('books/'.length));
-    if (!relPath || relPath.startsWith('..') || path.posix.isAbsolute(relPath)) {
+    const rawRel = entryName.slice('books/'.length);
+    if (!rawRel || rawRel.includes('\\') || rawRel.includes('\0')) {
       continue;
     }
+    const segments = rawRel.split('/').filter(Boolean);
+    if (
+      segments.length === 0 ||
+      segments.some((seg) => seg === '.' || seg === '..')
+    ) {
+      continue;
+    }
+    if (bookFiles.length >= MAX_BOOK_ENTRIES) {
+      throw new Error('备份包内书籍资源文件数量超出安全上限');
+    }
+    const relPath = segments.join('/');
     const data = await entry.async('nodebuffer');
+    totalBytes += data.byteLength;
+    if (totalBytes > MAX_EXTRACTED_BYTES) {
+      throw new Error('备份包解压总大小超出安全上限 (512MB)');
+    }
     bookFiles.push({ relPath, data });
   }
 

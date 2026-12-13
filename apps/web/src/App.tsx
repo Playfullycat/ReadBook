@@ -1,7 +1,9 @@
 import { lazy, Suspense } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { AuthStatusResponse } from '@readbook/shared';
 import { Loader2 } from 'lucide-react';
+import { ApiError, registerUnauthorizedHandler } from './lib/api';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthGate } from './components/AuthGate';
 import { AppLayout } from './components/AppLayout';
@@ -32,9 +34,22 @@ const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 15_000,
-      refetchOnWindowFocus: false
+      refetchOnWindowFocus: false,
+      retry: (failureCount, error) => {
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403 || error.status === 404)) {
+          return false;
+        }
+        return failureCount < 2;
+      }
     }
   }
+});
+
+registerUnauthorizedHandler(() => {
+  queryClient.setQueryData<AuthStatusResponse | undefined>(['auth-status'], (prev) =>
+    prev ? { ...prev, authenticated: false } : undefined
+  );
+  void queryClient.invalidateQueries({ queryKey: ['auth-status'] });
 });
 
 function PageFallback() {

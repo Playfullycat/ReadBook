@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AI_PROVIDER_PRESETS,
@@ -109,17 +109,36 @@ export function SettingsPage() {
   const [newPassword, setNewPassword] = useState('');
   const [securityMsg, setSecurityMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const syncedAiRef = useRef('');
+  const syncedReaderRef = useRef('');
+  const syncedVocabRef = useRef('');
+
   useEffect(() => {
     if (!settingsQuery.data) return;
     const s = settingsQuery.data;
-    setBaseUrl(s.ai.baseUrl);
-    setFastModel(s.ai.fastModel);
-    setStrongModel(s.ai.strongModel);
-    setTimeoutMs(s.ai.timeoutMs);
-    setConcurrency(s.ai.concurrency);
-    setReader(s.reader);
-    setVocab(s.vocabProfile);
-    setTheme(s.reader.theme);
+
+    const aiFp = JSON.stringify(s.ai);
+    if (aiFp !== syncedAiRef.current) {
+      syncedAiRef.current = aiFp;
+      setBaseUrl(s.ai.baseUrl);
+      setFastModel(s.ai.fastModel);
+      setStrongModel(s.ai.strongModel);
+      setTimeoutMs(s.ai.timeoutMs);
+      setConcurrency(s.ai.concurrency);
+    }
+
+    const readerFp = JSON.stringify(s.reader);
+    if (readerFp !== syncedReaderRef.current) {
+      syncedReaderRef.current = readerFp;
+      setReader(s.reader);
+      setTheme(s.reader.theme);
+    }
+
+    const vocabFp = JSON.stringify(s.vocabProfile);
+    if (vocabFp !== syncedVocabRef.current) {
+      syncedVocabRef.current = vocabFp;
+      setVocab(s.vocabProfile);
+    }
   }, [settingsQuery.data, setTheme]);
 
   const saveAiMutation = useMutation({
@@ -211,6 +230,13 @@ export function SettingsPage() {
         target
       });
       setTestResult(result);
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        model: target === 'fast' ? fastModel : strongModel,
+        latencyMs: 0,
+        error: err instanceof Error ? err.message : '网络连接异常'
+      });
     } finally {
       setTestingTarget(null);
     }
