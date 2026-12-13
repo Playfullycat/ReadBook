@@ -7,6 +7,19 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const workspaceRoot = path.resolve(__dirname, '../../..');
 
+function readWorkspaceVersion(): string {
+  try {
+    const raw = fs.readFileSync(path.join(workspaceRoot, 'package.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
+      return parsed.version.trim();
+    }
+  } catch {}
+  return '0.2.0';
+}
+
+const WORKSPACE_VERSION = readWorkspaceVersion();
+
 export interface ServerConfig {
   port: number;
   host: string;
@@ -132,6 +145,6 @@ export function loadConfig(overrides: Partial<{
     trustProxy,
     allowedOrigins,
     allowPrivateNetworkUrls,
-    version: '0.1.0'
+    version: WORKSPACE_VERSION
   };
 }
