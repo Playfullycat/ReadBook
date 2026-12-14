@@ -90,7 +90,6 @@ function TrendChart({ points }: { points: TrainingTrendPoint[] }) {
         className="w-full h-44 rounded-xl"
         style={{ backgroundColor: 'var(--bg-canvas)' }}
       >
-        {/* Horizontal grid lines */}
         {[0, 0.5, 1].map((t) => {
           const y = padT + plotH * (1 - t);
           const label = Math.round(minWpm + (maxWpm - minWpm) * t);
@@ -111,7 +110,6 @@ function TrendChart({ points }: { points: TrainingTrendPoint[] }) {
           );
         })}
 
-        {/* Accuracy line */}
         {accLine && (
           <path
             d={accLine}
@@ -122,7 +120,6 @@ function TrendChart({ points }: { points: TrainingTrendPoint[] }) {
           />
         )}
 
-        {/* WPM line */}
         {points.length > 1 && (
           <path
             d={wpmLine}
@@ -134,7 +131,6 @@ function TrendChart({ points }: { points: TrainingTrendPoint[] }) {
           />
         )}
 
-        {/* Data points */}
         {points.map((p, i) => (
           <g key={i}>
             <circle cx={xFor(i)} cy={yForWpm(p.wpm)} r="4" fill="var(--accent-primary)">
@@ -203,11 +199,12 @@ export function TrainingPage() {
   });
 
   const ov = overviewQuery.data;
-  const recentBooks = (booksQuery.data?.books ?? []).slice(0, 3);
+  const recentBooks = (booksQuery.data?.books ?? [])
+    .filter((b) => b.totalChapters > 0)
+    .slice(0, 3);
 
   return (
     <div className="space-y-7 pb-12">
-      {/* Header */}
       <header className="space-y-1.5">
         <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">每日意群阅读训练中心</h1>
         <p className="text-sm text-secondary">
@@ -215,7 +212,6 @@ export function TrainingPage() {
         </p>
       </header>
 
-      {/* Hero Daily Workout Launcher */}
       <section className="surface-card rounded-2xl p-6 sm:p-7 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="space-y-2">
@@ -311,7 +307,6 @@ export function TrainingPage() {
         )}
       </section>
 
-      {/* 4 Key Metrics */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         <div className="surface-card rounded-2xl p-4 space-y-1">
           <div className="flex items-center gap-1.5 text-xs text-muted">
@@ -359,7 +354,6 @@ export function TrainingPage() {
         </div>
       </div>
 
-      {/* 30-Day Habit Calendar + Trend Chart */}
       <div className="grid lg:grid-cols-2 gap-6">
         <section className="surface-card rounded-2xl p-5 space-y-4">
           <div className="flex items-center justify-between">
@@ -409,7 +403,6 @@ export function TrainingPage() {
         </section>
       </div>
 
-      {/* Book Pre-Reading Quick Launchers */}
       {recentBooks.length > 0 && (
         <section className="surface-card rounded-2xl p-5 space-y-3.5">
           <div className="flex items-center justify-between">
@@ -468,7 +461,6 @@ export function TrainingPage() {
         </section>
       )}
 
-      {/* Recent Session History */}
       <section className="surface-card rounded-2xl p-5 space-y-3.5">
         <div className="flex items-center gap-2">
           <Clock className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
@@ -521,7 +513,6 @@ export function TrainingPage() {
         )}
       </section>
 
-      {/* Active Workout Modal */}
       {activePlan && (
         <ChunkWorkoutModal
           plan={activePlan}

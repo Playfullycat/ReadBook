@@ -199,7 +199,8 @@ export const phraseLookupSchema = z.object({
   tokenIndex: z.number().int().min(0),
   spanStart: z.number().int().min(0).optional(),
   spanEnd: z.number().int().min(0).optional(),
-  preferWordOnly: z.boolean().optional().default(false)
+  preferWordOnly: z.boolean().optional().default(false),
+  forceAi: z.boolean().optional().default(false)
 });
 
 export const saveUserChunksSchema = z.object({
@@ -394,6 +395,10 @@ export const studioWebTaskSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('article'),
     params: generateArticleSchema
+  }),
+  z.object({
+    kind: z.literal('novel_outline'),
+    params: createNovelSchema
   }),
   z.object({
     kind: z.literal('novel_create'),

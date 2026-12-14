@@ -284,6 +284,10 @@ export function LibraryPage() {
         <div className="grid lg:grid-cols-2 gap-5">
           {filteredBooks.map((book) => {
             const sourceMeta = SOURCE_LABELS[book.sourceType];
+            const isOutlineOnly = book.totalChapters === 0;
+            const targetPath = isOutlineOnly
+              ? '/studio'
+              : `/read/${book.id}/${book.lastChapterIndex}`;
             const progressPct =
               book.totalChapters > 0
                 ? Math.round(((book.lastChapterIndex + 1) / book.totalChapters) * 100)
@@ -299,7 +303,7 @@ export function LibraryPage() {
                 className="surface-card rounded-2xl overflow-hidden flex flex-col justify-between transition-colors duration-150 hover:border-teal-700/40"
               >
                 <div
-                  onClick={() => navigate(`/read/${book.id}/${book.lastChapterIndex}`)}
+                  onClick={() => navigate(targetPath)}
                   className="p-5 flex gap-4 cursor-pointer flex-1"
                 >
                   {book.coverUrl ? (
@@ -348,7 +352,12 @@ export function LibraryPage() {
                         >
                           {sourceMeta.label}
                         </span>
-                        {book.preprocessStatus === 'done' && (
+                        {isOutlineOnly && (
+                          <span className="text-[10px] font-medium px-2 py-0.5 rounded-full whitespace-nowrap text-[color:var(--tone-warn)] bg-amber-500/15">
+                            已定大纲
+                          </span>
+                        )}
+                        {!isOutlineOnly && book.preprocessStatus === 'done' && (
                           <span
                             className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full whitespace-nowrap"
                             style={{
@@ -360,7 +369,7 @@ export function LibraryPage() {
                             <span>已预处理</span>
                           </span>
                         )}
-                        {book.preprocessStatus === 'partial' && !showJobPanel && (
+                        {!isOutlineOnly && book.preprocessStatus === 'partial' && !showJobPanel && (
                           <span
                             className="text-[10px] px-2 py-0.5 rounded-full whitespace-nowrap text-[color:var(--tone-warn)] bg-amber-500/15"
                           >
@@ -505,11 +514,13 @@ export function LibraryPage() {
                     <div className="flex items-center justify-between text-[11px] text-muted">
                       <span className="inline-flex items-center gap-1">
                         <Clock className="w-3 h-3" />
-                        {book.lastReadAt
-                          ? `读至第 ${book.lastChapterIndex + 1} / ${book.totalChapters} 章`
-                          : '尚未开始阅读'}
+                        {isOutlineOnly
+                          ? '总控大纲已保存 · 待写第 1 章'
+                          : book.lastReadAt
+                            ? `读至第 ${book.lastChapterIndex + 1} / ${book.totalChapters} 章`
+                            : '尚未开始阅读'}
                       </span>
-                      <span>{book.lastReadAt ? `${progressPct}%` : '0%'}</span>
+                      <span>{!isOutlineOnly && book.lastReadAt ? `${progressPct}%` : '0%'}</span>
                     </div>
                     <div
                       className="h-1.5 rounded-full overflow-hidden"
@@ -518,7 +529,7 @@ export function LibraryPage() {
                       <div
                         className="h-full rounded-full transition-all duration-300"
                         style={{
-                          width: `${book.lastReadAt ? progressPct : 0}%`,
+                          width: `${!isOutlineOnly && book.lastReadAt ? progressPct : 0}%`,
                           backgroundColor: 'var(--accent-primary)'
                         }}
                       />
@@ -551,15 +562,19 @@ export function LibraryPage() {
                     <div className="flex items-center justify-between gap-2 pt-0.5">
                       <button
                         type="button"
-                        onClick={() => navigate(`/read/${book.id}/${book.lastChapterIndex}`)}
+                        onClick={() => navigate(targetPath)}
                         className="text-xs font-semibold cursor-pointer hover:underline whitespace-nowrap"
                         style={{ color: 'var(--accent-primary)' }}
                       >
-                        {book.lastReadAt ? '继续阅读 →' : '开始阅读 →'}
+                        {isOutlineOnly
+                          ? '去工坊写第 1 章 →'
+                          : book.lastReadAt
+                            ? '继续阅读 →'
+                            : '开始阅读 →'}
                       </button>
 
                       <div className="flex items-center gap-1 shrink-0">
-                        {!showJobPanel && (
+                        {!showJobPanel && !isOutlineOnly && (
                           <button
                             type="button"
                             onClick={() => {

@@ -12,7 +12,7 @@ describe('SQLite Database & Migrations', () => {
     const dbCtx = createDatabase(dbPath);
     try {
       expect(dbCtx.journalMode).toBe('wal');
-      expect(dbCtx.schemaVersion).toBe(1);
+      expect(dbCtx.schemaVersion).toBe(2);
 
       const tables = dbCtx.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -34,9 +34,13 @@ describe('SQLite Database & Migrations', () => {
         ])
       );
 
-      // Reopening runs migrations idempotently
       dbCtx.reopen();
-      expect(dbCtx.schemaVersion).toBe(1);
+      expect(dbCtx.schemaVersion).toBe(2);
+
+      const chapterCols = dbCtx.db
+        .prepare("PRAGMA table_info('chapters')")
+        .all() as Array<{ name: string }>;
+      expect(chapterCols.map((c) => c.name)).toContain('glossary_json');
     } finally {
       dbCtx.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -17,6 +17,19 @@ export interface StoryCharacter {
   traits: string;
 }
 
+export interface StoryChapterPlan {
+  chapter: number;
+  title: string;
+  events: string[];
+}
+
+export interface StoryVocabTarget {
+  word: string;
+  meaning: string;
+  introduceChapter: number;
+  recycleChapters: number[];
+}
+
 export interface StoryBible {
   genre: string;
   premise: string;
@@ -27,7 +40,10 @@ export interface StoryBible {
   wordsPerChapter: number;
   characters: StoryCharacter[];
   outline: string[];
+  chapterPlans?: StoryChapterPlan[];
+  vocabSyllabus?: StoryVocabTarget[];
   storySummary: string;
+  lastChapterSummary?: string;
   nextPlotHooks: string[];
   targetPhrasesUsed: string[];
 }
@@ -52,7 +68,7 @@ export interface VocabAssessmentResult {
   }>;
 }
 
-export type StudioWebTaskKind = 'article' | 'novel_create' | 'novel_continue';
+export type StudioWebTaskKind = 'article' | 'novel_outline' | 'novel_create' | 'novel_continue';
 
 export interface StudioWebPromptResponse {
   kind: StudioWebTaskKind;
@@ -60,6 +76,10 @@ export interface StudioWebPromptResponse {
   prompt: string;
   targetReviewPhrases: string[];
   nextChapterNumber?: number;
+  chapterNewVocab?: string[];
+  chapterRecycleVocab?: string[];
+  chapterPlannedEvents?: string[];
+  recommendedModelHint?: string;
 }
 
 export interface StudioWebImportResponse {

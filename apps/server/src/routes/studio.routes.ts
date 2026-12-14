@@ -66,6 +66,24 @@ export function createStudioRoutes(
     }
   });
 
+  app.post('/novels/outline', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = createNovelSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message || '小说总大纲参数无效' }, 400);
+    }
+
+    try {
+      const result = await studioService.createNovelOutline(parsed.data);
+      return c.json(result, 201);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : '生成小说总大纲失败' },
+        400
+      );
+    }
+  });
+
   app.post('/novels', async (c) => {
     const body = await c.req.json().catch(() => null);
     const parsed = createNovelSchema.safeParse(body);

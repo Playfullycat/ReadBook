@@ -39,7 +39,7 @@ export interface ChapterSummary {
   sentenceCount: number;
 }
 
-import type { PreprocessJobSummary } from './analysis-types.js';
+import type { ChapterGlossaryEntry, PreprocessJobSummary } from './analysis-types.js';
 import type { StoryBible } from './studio-types.js';
 
 export interface BookDetail extends BookSummary {
@@ -77,6 +77,7 @@ export interface ChapterContent {
   };
   chapter: ChapterSummary;
   paragraphs: ChapterParagraph[];
+  glossary?: ChapterGlossaryEntry[];
 }
 
 export interface ImportBookResult {

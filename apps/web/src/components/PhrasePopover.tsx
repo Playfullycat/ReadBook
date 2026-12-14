@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   joinTokens,
+  type ChapterGlossaryEntry,
   type PhraseLookupResponse,
   type SentenceChunk,
   type SentenceRecord
@@ -16,6 +17,7 @@ import {
   BookOpenText,
   ArrowLeftRight,
   Zap,
+  Sparkles,
   AlertCircle
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -34,10 +36,24 @@ export interface ActiveLookupTarget {
   };
 }
 
+function normalizeClientToken(raw: string): string {
+  let clean = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[’‘`]/g, "'")
+    .replace(/^[^a-z]+|[^a-z]+$/g, '');
+  if (clean.endsWith("'s") && clean.length > 3) {
+    clean = clean.slice(0, -2);
+  }
+  return clean;
+}
+
 interface PhrasePopoverProps {
   target: ActiveLookupTarget;
   bookId: string;
   chapterId: string;
+  chapterGlossary?: ChapterGlossaryEntry[];
+  hasAiKey?: boolean;
   onSpeak: (text: string) => void;
   onClose: () => void;
   onOpenSentenceDrawer: (sentence: SentenceRecord) => void;
@@ -48,6 +64,8 @@ export function PhrasePopover({
   target,
   bookId,
   chapterId,
+  chapterGlossary,
+  hasAiKey,
   onSpeak,
   onClose,
   onOpenSentenceDrawer,
@@ -59,6 +77,7 @@ export function PhrasePopover({
   const hasCustomSpan = spanStart !== undefined && spanEnd !== undefined && spanEnd > spanStart;
 
   const [preferWordOnly, setPreferWordOnly] = useState(false);
+  const [forceAi, setForceAi] = useState(false);
   const [liveResult, setLiveResult] = useState<PhraseLookupResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -74,9 +93,8 @@ export function PhrasePopover({
     return activeChunks?.find((c) => idx >= c.start && idx <= c.end) ?? null;
   }, [activeChunks, spanStart, tokenIndex]);
 
-  // 0ms client-side instant hit if sentence was already preprocessed and clicked word is inside a phrase!
   const instantPreprocessedHit: PhraseLookupResponse | null = useMemo(() => {
-    if (hasCustomSpan || preferWordOnly) return null;
+    if (hasCustomSpan || preferWordOnly || forceAi) return null;
     const hit = sentence.phrases?.find(
       (p) => tokenIndex >= p.start && tokenIndex <= p.end
     );
@@ -91,6 +109,7 @@ export function PhrasePopover({
       category: hit.type,
       meaning: hit.meaning,
       note: hit.note,
+      canEnhanceWithAi: false,
       chunk: enclosingChunk,
       phrase: hit,
       sentenceTranslation: sentence.translation,
@@ -98,16 +117,59 @@ export function PhrasePopover({
       source: 'preprocessed',
       latencyMs: 0
     };
-  }, [hasCustomSpan, preferWordOnly, sentence, tokenIndex, enclosingChunk]);
+  }, [hasCustomSpan, preferWordOnly, forceAi, sentence, tokenIndex, enclosingChunk]);
+
+  const instantGlossaryHit: PhraseLookupResponse | null = useMemo(() => {
+    if (hasCustomSpan || forceAi || hasAiKey || instantPreprocessedHit) return null;
+    if (!chapterGlossary || chapterGlossary.length === 0) return null;
+    const rawToken = sentence.tokens[tokenIndex] ?? '';
+    const norm = normalizeClientToken(rawToken);
+    if (!norm) return null;
+    const hit = chapterGlossary.find(
+      (g) => normalizeClientToken(g.word) === norm || normalizeClientToken(g.lemma) === norm
+    );
+    if (!hit) return null;
+    return {
+      sentenceId: sentence.id,
+      matchedType: 'word',
+      start: tokenIndex,
+      end: tokenIndex,
+      text: rawToken,
+      lemma: hit.lemma || hit.word,
+      phonetic: hit.phonetic,
+      category: hit.pos || '语境词表',
+      meaning: hit.meaning,
+      note: hit.note,
+      canEnhanceWithAi: false,
+      chunk: enclosingChunk,
+      phrase: null,
+      sentenceTranslation: sentence.translation,
+      sentenceGrammar: sentence.grammar,
+      source: 'chapter_glossary',
+      latencyMs: 0
+    };
+  }, [
+    hasCustomSpan,
+    forceAi,
+    instantPreprocessedHit,
+    chapterGlossary,
+    sentence,
+    tokenIndex,
+    enclosingChunk,
+    hasAiKey
+  ]);
+
+  const instantHit = instantPreprocessedHit ?? instantGlossaryHit;
 
   useEffect(() => {
     setPreferWordOnly(false);
+    setForceAi(false);
     setLiveResult(null);
     setErrorMsg(null);
   }, [sentence.id, tokenIndex, spanStart, spanEnd]);
 
   useEffect(() => {
-    if (instantPreprocessedHit) {
+    if (instantHit) {
       setLoading(false);
       setErrorMsg(null);
       return;
@@ -123,7 +185,8 @@ export function PhrasePopover({
         tokenIndex,
         spanStart,
         spanEnd,
-        preferWordOnly
+        preferWordOnly,
+        forceAi
       })
       .then((res) => {
         if (cancelled) return;
@@ -143,12 +206,13 @@ export function PhrasePopover({
       cancelled = true;
     };
   }, [
-    instantPreprocessedHit,
+    instantHit,
     sentence.id,
     tokenIndex,
     spanStart,
     spanEnd,
     preferWordOnly,
+    forceAi,
     onSentenceUpdated
   ]);
 
@@ -175,14 +239,13 @@ export function PhrasePopover({
     }
   });
 
-  const data = instantPreprocessedHit ?? liveResult;
+  const data = instantHit ?? liveResult;
   const clickedWord = sentence.tokens[tokenIndex] ?? '';
   const selectedSpanText = hasCustomSpan
     ? joinTokens(sentence.tokens.slice(spanStart!, spanEnd! + 1))
     : clickedWord;
 
-  // Smart viewport positioning (clamped cleanly so it never overflows left/right/bottom)
-  const POPOVER_W = 360;
+  const POPOVER_W = 368;
   const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1200;
   const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800;
   const centerX = anchorRect.left + anchorRect.width / 2;
@@ -208,7 +271,6 @@ export function PhrasePopover({
       }}
       onClick={(e) => e.stopPropagation()}
     >
-      {/* Top Bar */}
       <div
         className="px-4 py-3 border-b flex items-start justify-between gap-2"
         style={{
@@ -221,6 +283,9 @@ export function PhrasePopover({
             <span className="font-reading-serif text-lg font-bold leading-snug break-words">
               {data ? data.text : selectedSpanText}
             </span>
+            {data?.phonetic && (
+              <span className="font-mono text-xs text-muted">/{data.phonetic}/</span>
+            )}
             {data && (
               <span
                 className="text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0"
@@ -241,19 +306,23 @@ export function PhrasePopover({
             )}
           </div>
           {data && (
-            <div className="flex items-center gap-2 text-[11px] text-muted mt-0.5">
+            <div className="flex items-center gap-2 text-[11px] text-muted mt-0.5 flex-wrap">
               {data.lemma && data.lemma.toLowerCase() !== data.text.toLowerCase() && (
                 <span>原形：{data.lemma}</span>
               )}
               <span className="inline-flex items-center gap-0.5">
                 <Zap className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
                 {data.source === 'preprocessed'
-                  ? '预处理秒开 (0ms)'
-                  : data.source === 'phrase_cache'
-                    ? `缓存命中 (${data.latencyMs}ms)`
-                    : data.source === 'local_fallback'
-                      ? '本地词组库'
-                      : `AI 语境解析 (${data.latencyMs}ms)`}
+                  ? '预处理词组 (0ms)'
+                  : data.source === 'chapter_glossary'
+                    ? `本篇语境词表 (${data.latencyMs}ms)`
+                    : data.source === 'offline_dict'
+                      ? `离线基础词典 (${data.latencyMs}ms)`
+                      : data.source === 'phrase_cache'
+                        ? `缓存命中 (${data.latencyMs}ms)`
+                        : data.source === 'local_fallback'
+                          ? '本地词组库'
+                          : `AI 语境精讲 (${data.latencyMs}ms)`}
               </span>
             </div>
           )}
@@ -284,12 +353,13 @@ export function PhrasePopover({
         </div>
       </div>
 
-      {/* Body */}
       <div className="p-4 space-y-3">
         {loading ? (
           <div className="flex items-center gap-2.5 text-xs text-secondary py-3">
             <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent-primary)' }} />
-            <span>正在结合上下文识别整体词组与释义...</span>
+            <span>
+              {forceAi ? '正在调用 AI 结合本句精讲...' : '正在查询词组与语境释义...'}
+            </span>
           </div>
         ) : errorMsg ? (
           <div className="text-xs text-red-600 bg-red-500/10 border border-red-500/20 rounded-xl p-3 space-y-1.5">
@@ -321,35 +391,68 @@ export function PhrasePopover({
                   单词本义参考：{data.wordMeaning}
                 </p>
               )}
+              {data.dictionaryMeaning && data.source === 'chapter_glossary' && (
+                <p className="text-[11px] text-muted m-0 pt-0.5 leading-relaxed">
+                  词典常见义：{data.dictionaryMeaning}
+                </p>
+              )}
+              {data.source === 'offline_dict' && data.sentenceTranslation && (
+                <p className="text-[11px] text-muted m-0 pt-0.5 leading-relaxed">
+                  本句译文参考：{data.sentenceTranslation}
+                </p>
+              )}
             </div>
 
-            {/* Phrase <-> Word toggle when clicked word is part of a multi-word phrase */}
-            {!hasCustomSpan && (
-              <div className="flex items-center gap-2">
-                {data.matchedType === 'phrase' && !preferWordOnly ? (
+            {(!hasCustomSpan || (data.canEnhanceWithAi && !forceAi)) && (
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  {!hasCustomSpan && data.matchedType === 'phrase' && !preferWordOnly ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForceAi(false);
+                        setLiveResult(null);
+                        setPreferWordOnly(true);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-primary cursor-pointer"
+                    >
+                      <ArrowLeftRight className="w-3 h-3" />
+                      <span>仅看单词 “{clickedWord}” 原义</span>
+                    </button>
+                  ) : !hasCustomSpan && preferWordOnly ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForceAi(false);
+                        setLiveResult(null);
+                        setPreferWordOnly(false);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer"
+                      style={{ color: 'var(--accent-primary)' }}
+                    >
+                      <ArrowLeftRight className="w-3 h-3" />
+                      <span>返回整体词组释义</span>
+                    </button>
+                  ) : null}
+                </div>
+
+                {data.canEnhanceWithAi && !forceAi && (
                   <button
                     type="button"
-                    onClick={() => setPreferWordOnly(true)}
-                    className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-primary cursor-pointer"
-                  >
-                    <ArrowLeftRight className="w-3 h-3" />
-                    <span>仅看单词 “{clickedWord}” 原义</span>
-                  </button>
-                ) : preferWordOnly ? (
-                  <button
-                    type="button"
-                    onClick={() => setPreferWordOnly(false)}
+                    onClick={() => {
+                      setLiveResult(null);
+                      setForceAi(true);
+                    }}
                     className="inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer"
                     style={{ color: 'var(--accent-primary)' }}
                   >
-                    <ArrowLeftRight className="w-3 h-3" />
-                    <span>返回整体词组释义</span>
+                    <Sparkles className="w-3 h-3" />
+                    <span>AI 结合本句精讲</span>
                   </button>
-                ) : null}
+                )}
               </div>
             )}
 
-            {/* Enclosing Semantic Chunk Info */}
             {chunkText && enclosingChunk && (
               <div
                 className="rounded-xl p-2.5 border text-xs space-y-1"
@@ -402,7 +505,6 @@ export function PhrasePopover({
               </div>
             )}
 
-            {/* Action Footer */}
             <div className="flex items-center gap-2 pt-1">
               <button
                 type="button"
@@ -413,7 +515,7 @@ export function PhrasePopover({
                     lemma: data.lemma,
                     kind: data.matchedType === 'phrase' ? 'phrase' : 'word',
                     meaning: data.meaning,
-                    phonetic: '',
+                    phonetic: data.phonetic ?? '',
                     note: data.note ?? '',
                     contextSentence: sentence.text,
                     bookId,

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   ActivePreprocessMode,
   StudioWebImportResponse,
@@ -67,6 +67,7 @@ const PREPROCESS_MODES: ReadonlyArray<{
 
 const STUDIO_KIND_LABELS: Record<StudioWebTaskKind, string> = {
   article: '网页 AI 免 Key 生成分级文章',
+  novel_outline: '第 1 步 · 网页 AI 定总控大纲与全书词表',
   novel_create: '网页 AI 免 Key 创建连载小说',
   novel_continue: '网页 AI 免 Key 续写下一章'
 };
@@ -390,7 +391,7 @@ function ChapterPreprocessBody({
       setRawResponse('');
       setImportStatus({
         kind: 'succeeded',
-        summary: `本次成功导入 ${res.importedCount} 句 · 本章剩余 ${res.remainingPendingInChapter} 句待分析`
+        summary: `本次成功导入 ${res.importedCount} 句${res.glossaryCount ? `（含 ${res.glossaryCount} 条语境词表）` : ''} · 本章剩余 ${res.remainingPendingInChapter} 句待分析`
       });
       if (onlyPending) {
         setPacketIdx(0);
@@ -580,12 +581,15 @@ interface StudioTaskBodyProps {
 }
 
 function StudioTaskBody({ target, onImportingChange }: StudioTaskBodyProps) {
+  const queryClient = useQueryClient();
   const [rawResponse, setRawResponse] = useState('');
   const [importStatus, setImportStatus] = useState<ImportStatus>({ kind: 'idle' });
 
   const promptQuery = useQuery({
     queryKey: ['studio-web-prompt', target.task],
-    queryFn: () => api.getStudioWebPrompt(target.task)
+    queryFn: () => api.getStudioWebPrompt(target.task),
+    staleTime: 0,
+    gcTime: 0
   });
 
   const data = promptQuery.data;
@@ -599,6 +603,7 @@ function StudioTaskBody({ target, onImportingChange }: StudioTaskBodyProps) {
         task: target.task,
         rawResponse
       });
+      queryClient.removeQueries({ queryKey: ['studio-web-prompt'] });
       setRawResponse('');
       setImportStatus({ kind: 'idle' });
       target.onCompleted(res);
@@ -636,23 +641,103 @@ function StudioTaskBody({ target, onImportingChange }: StudioTaskBodyProps) {
     );
   }
 
+  const isOutlineTask = target.task.kind === 'novel_outline';
+  const showChunkBadge = !isOutlineTask && target.task.params.annotateChunks !== false;
+
   return (
     <div className="space-y-4">
+      {data.recommendedModelHint && (
+        <div
+          className="rounded-xl px-3.5 py-2.5 border text-xs leading-relaxed flex items-start gap-2"
+          style={{
+            backgroundColor: 'var(--accent-soft)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-primary)'
+          }}
+        >
+          <Sparkles className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--accent-primary)' }} />
+          <span>{data.recommendedModelHint}</span>
+        </div>
+      )}
+
       <div
-        className="rounded-2xl p-3.5 border space-y-2 text-xs"
+        className="rounded-2xl p-3.5 border space-y-2.5 text-xs"
         style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-semibold text-primary">{data.titleHint}</span>
+          {showChunkBadge && (
+            <span
+              className="text-[11px] font-semibold px-2 py-0.5 rounded-full"
+              style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-primary)' }}
+            >
+              一步附带意群 · 词组 · 语境词表 · 译文 · 语法
+            </span>
+          )}
           {data.nextChapterNumber !== undefined && (
             <span
               className="text-[11px] font-semibold px-2 py-0.5 rounded-full"
               style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-primary)' }}
             >
-              续写第 {data.nextChapterNumber} 章
+              {data.nextChapterNumber === 1 ? '写第 1 章' : `续写第 ${data.nextChapterNumber} 章`}
             </span>
           )}
         </div>
+
+        {data.chapterPlannedEvents && data.chapterPlannedEvents.length > 0 && (
+          <div className="space-y-1">
+            <div className="text-[11px] font-semibold text-secondary">本章大纲关键事件</div>
+            <ol className="m-0 pl-4 space-y-0.5 text-[11px] text-secondary leading-relaxed list-decimal">
+              {data.chapterPlannedEvents.map((ev, idx) => (
+                <li key={idx}>{ev}</li>
+              ))}
+            </ol>
+          </div>
+        )}
+
+        {data.chapterNewVocab && data.chapterNewVocab.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-muted">
+              本章新引入目标词 ({data.chapterNewVocab.length})：
+            </span>
+            {data.chapterNewVocab.map((word) => (
+              <span
+                key={word}
+                lang="en"
+                className="text-[11px] px-2 py-0.5 rounded-full border font-medium"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  borderColor: 'var(--accent-primary)',
+                  color: 'var(--accent-primary)'
+                }}
+              >
+                {word}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {data.chapterRecycleVocab && data.chapterRecycleVocab.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-muted">
+              本章自然复现词 ({data.chapterRecycleVocab.length})：
+            </span>
+            {data.chapterRecycleVocab.map((word) => (
+              <span
+                key={word}
+                lang="en"
+                className="text-[11px] px-2 py-0.5 rounded-full border"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-primary)'
+                }}
+              >
+                {word}
+              </span>
+            ))}
+          </div>
+        )}
 
         {data.targetReviewPhrases.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
@@ -680,8 +765,8 @@ function StudioTaskBody({ target, onImportingChange }: StudioTaskBodyProps) {
         rawResponse={rawResponse}
         onChange={setRawResponse}
         onSubmit={handleImport}
-        submitLabel="解析并入库阅读"
-        submittingLabel="正在解析并入库..."
+        submitLabel={isOutlineTask ? '解析并保存总控大纲' : '解析并入库阅读'}
+        submittingLabel={isOutlineTask ? '正在解析并保存大纲...' : '正在解析并入库...'}
         importStatus={importStatus}
       />
     </div>

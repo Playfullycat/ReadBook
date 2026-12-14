@@ -1,6 +1,7 @@
 import {
   joinTokens,
   type ActivePreprocessMode,
+  type ChapterGlossaryEntry,
   type PreprocessMode,
   type SentenceChunk,
   type SentenceGrammar,
@@ -8,8 +9,15 @@ import {
 } from '@readbook/shared';
 import { createChatCompletion, type ChatMessage } from './ai-client.js';
 import { detectLocalPhrasesInTokens } from './local-phrases.js';
+import { lookupOfflineWord, normalizeLookupToken } from './offline-dictionary.js';
 
 export type { ActivePreprocessMode };
+
+export const CHUNK_SPLITTING_RULE =
+  'Split each sentence sequentially into natural 3-7 word semantic chunks (use 1-2 words only for brief dialogue tags or standalone linkers; avoid choppy fragments) covering EVERY word unchanged. STRICTLY FORBIDDEN to break inside prepositional phrases (keep "in the dark forest" intact, NEVER "in the" + "dark forest"), infinitives (keep "to find out" / "decided to leave" intact), phrasal verbs (keep "move forward" / "turn on" intact), or compound nouns / determiner+noun phrases (keep "the old meeting group" intact).';
+
+export const CHAPTER_GLOSSARY_RULE =
+  'Include a chapter-level deduplicated contextual word glossary in top-level "w": ONLY 20-40 high-value single words from this text (CEFR i+1 target words, vivid content words, and ANY polysemous/context-shifted words whose meaning here differs from their most common sense, e.g. "watch" meaning 怀表 instead of 观看, or "run" meaning 经营). SKIP basic unambiguous words (the, a, is, she, good, window, etc.) because an offline dictionary already covers them. Format each item as a compact tuple: [word_or_lemma, pos(n./v./adj./adv.), concise_zh_meaning_in_this_context(<=14字), optional_context_note(<=22字, required for polysemous words)].';
 
 export interface SentenceToAnalyze {
   id: string;
@@ -113,10 +121,235 @@ function collectJsonCandidates(raw: string): string[] {
   return candidates;
 }
 
+type JsonContainerFrame =
+  | { type: 'array' }
+  | { type: 'object'; phase: 'key' | 'colon' | 'value' | 'comma' };
+
+function skipJsonWhitespace(input: string, index: number): number {
+  let i = index;
+  while (i < input.length && /\s/.test(input[i])) {
+    i += 1;
+  }
+  return i;
+}
+
+function startsJsonValueToken(input: string, index: number): boolean {
+  if (index >= input.length) return false;
+  const ch = input[index];
+  if (
+    ch === '"' ||
+    ch === '{' ||
+    ch === '[' ||
+    ch === ']' ||
+    ch === '-' ||
+    (ch >= '0' && ch <= '9')
+  ) {
+    return true;
+  }
+  return /^(?:true|false|null)(?=[\s,}\]])/.test(input.slice(index));
+}
+
+function looksLikeObjectKeyAt(input: string, index: number): boolean {
+  if (input[index] !== '"') return false;
+  let i = index + 1;
+  let escaped = false;
+  while (i < input.length) {
+    const ch = input[i];
+    if (escaped) {
+      escaped = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') return false;
+    if (ch === '"') {
+      return input[skipJsonWhitespace(input, i + 1)] === ':';
+    }
+    i += 1;
+  }
+  return false;
+}
+
+function isLikelyClosingQuote(
+  input: string,
+  quoteIndex: number,
+  stack: JsonContainerFrame[],
+  isKey: boolean
+): boolean {
+  const nextIdx = skipJsonWhitespace(input, quoteIndex + 1);
+  const top = stack[stack.length - 1];
+
+  if (isKey) {
+    return input[nextIdx] === ':';
+  }
+  if (nextIdx >= input.length) {
+    return stack.length === 0;
+  }
+
+  const next = input[nextIdx];
+  if (next === '}') {
+    if (top?.type !== 'object') return false;
+    const afterClose = skipJsonWhitespace(input, nextIdx + 1);
+    return (
+      afterClose >= input.length ||
+      input[afterClose] === ',' ||
+      input[afterClose] === '}' ||
+      input[afterClose] === ']'
+    );
+  }
+  if (next === ']') {
+    if (top?.type !== 'array') return false;
+    const afterClose = skipJsonWhitespace(input, nextIdx + 1);
+    return (
+      afterClose >= input.length ||
+      input[afterClose] === ',' ||
+      input[afterClose] === '}' ||
+      input[afterClose] === ']'
+    );
+  }
+  if (next === ',') {
+    const afterComma = skipJsonWhitespace(input, nextIdx + 1);
+    if (top?.type === 'object') {
+      return input[afterComma] === '}' || looksLikeObjectKeyAt(input, afterComma);
+    }
+    if (top?.type === 'array') {
+      return startsJsonValueToken(input, afterComma);
+    }
+  }
+  return false;
+}
+
+function repairMalformedJson(input: string): string {
+  const stack: JsonContainerFrame[] = [];
+  let out = '';
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i];
+
+    if (ch === '"') {
+      const top = stack[stack.length - 1];
+      const isKey = top?.type === 'object' && top.phase === 'key';
+      out += '"';
+      i += 1;
+
+      while (i < input.length) {
+        const sc = input[i];
+        if (sc === '\\') {
+          if (i + 1 < input.length) {
+            const next = input[i + 1];
+            if (next === "'") {
+              out += "'";
+            } else if (/^["\\/bfnrtu]$/.test(next)) {
+              out += sc + next;
+            } else {
+              out += '\\\\' + next;
+            }
+            i += 2;
+          } else {
+            out += '\\\\';
+            i += 1;
+          }
+          continue;
+        }
+        if (sc === '"') {
+          if (isLikelyClosingQuote(input, i, stack, isKey)) {
+            out += '"';
+            i += 1;
+            break;
+          }
+          out += '\\"';
+          i += 1;
+          continue;
+        }
+        if (sc === '\n') {
+          out += '\\n';
+          i += 1;
+          continue;
+        }
+        if (sc === '\r') {
+          i += 1;
+          continue;
+        }
+        if (sc === '\t') {
+          out += '\\t';
+          i += 1;
+          continue;
+        }
+        if (sc.charCodeAt(0) < 0x20) {
+          out += ' ';
+          i += 1;
+          continue;
+        }
+        out += sc;
+        i += 1;
+      }
+
+      if (top?.type === 'object') {
+        top.phase = isKey ? 'colon' : 'comma';
+      }
+      continue;
+    }
+
+    if (ch === ',') {
+      const next = input[skipJsonWhitespace(input, i + 1)];
+      if (next === '}' || next === ']') {
+        i += 1;
+        continue;
+      }
+      const top = stack[stack.length - 1];
+      if (top?.type === 'object') {
+        top.phase = 'key';
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '{') {
+      stack.push({ type: 'object', phase: 'key' });
+    } else if (ch === '[') {
+      stack.push({ type: 'array' });
+    } else if (ch === '}' || ch === ']') {
+      stack.pop();
+      const parent = stack[stack.length - 1];
+      if (parent?.type === 'object' && parent.phase === 'value') {
+        parent.phase = 'comma';
+      }
+    } else if (ch === ':') {
+      const top = stack[stack.length - 1];
+      if (top?.type === 'object') {
+        top.phase = 'value';
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function parseJsonCandidate(candidate: string): unknown {
+  try {
+    return JSON.parse(candidate) as unknown;
+  } catch {
+    const repaired = repairMalformedJson(candidate);
+    if (repaired !== candidate) {
+      return JSON.parse(repaired) as unknown;
+    }
+    throw new Error('AI 返回内容不是合法 JSON 对象');
+  }
+}
+
 export function extractJsonObject<T>(raw: string): T {
   for (const candidate of collectJsonCandidates(raw)) {
     try {
-      const parsed = JSON.parse(candidate) as unknown;
+      const parsed = parseJsonCandidate(candidate);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return parsed as T;
       }
@@ -129,7 +362,7 @@ export function extractJsonObject<T>(raw: string): T {
 function extractRawSentenceArray(raw: string): RawAiSentenceResult[] {
   for (const candidate of collectJsonCandidates(raw)) {
     try {
-      const parsed = JSON.parse(candidate) as unknown;
+      const parsed = parseJsonCandidate(candidate);
       if (Array.isArray(parsed)) {
         const valid = parsed.filter(isRawSentenceObject);
         if (valid.length > 0) {
@@ -183,14 +416,15 @@ interface RawAiPhrase {
   n?: string;
 }
 
-type RawChunkEntry = RawAiChunk | [string, string?, string?];
+type RawChunkEntry = RawAiChunk | [string, string?, string?] | string;
 type RawPhraseEntry = RawAiPhrase | [string, string, string?, string?, string?];
 
-interface RawAiSentenceResult {
+export interface RawAiSentenceResult {
   id?: string | number;
   i?: string | number;
-  chunks?: RawChunkEntry[];
-  c?: RawChunkEntry[];
+  text?: string;
+  chunks?: RawChunkEntry[] | string;
+  c?: RawChunkEntry[] | string;
   phrases?: RawPhraseEntry[];
   p?: RawPhraseEntry[];
   translation?: string;
@@ -209,9 +443,76 @@ interface RawAiSentenceResult {
   };
 }
 
-function normalizeRawChunks(entries: RawChunkEntry[] | undefined): RawAiChunk[] | undefined {
+export function extractTextFromRawSentence(raw: RawAiSentenceResult): string {
+  if (typeof raw.text === 'string' && raw.text.trim().length > 0) {
+    return raw.text.replace(/\s+/g, ' ').trim();
+  }
+  const chunks = normalizeRawChunks(raw.c ?? raw.chunks);
+  if (!chunks || chunks.length === 0) return '';
+  return chunks
+    .map((ch) => (ch.text ?? '').trim())
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+([,.;:?!])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function alignSingleSentenceAnalysis(
+  sentence: SentenceToAnalyze,
+  raw: RawAiSentenceResult
+): AnalyzedSentencePayload {
+  const chunks = alignChunksToTokens(sentence.tokens, normalizeRawChunks(raw.c ?? raw.chunks));
+  const phrases = alignPhrasesToTokens(
+    sentence.tokens,
+    normalizeRawPhrases(raw.p ?? raw.phrases),
+    true
+  );
+  const rawTrans = raw.t ?? raw.translation;
+  const translation = typeof rawTrans === 'string' && rawTrans.trim() ? rawTrans.trim() : null;
+  const rawGrammar = raw.g ?? raw.grammar;
+  const skeleton = rawGrammar?.sk ?? rawGrammar?.skeleton;
+  const rawPoints = rawGrammar?.pts ?? rawGrammar?.points;
+  const grammar: SentenceGrammar | null =
+    typeof skeleton === 'string' && skeleton.trim()
+      ? {
+          skeleton: skeleton.trim(),
+          points: Array.isArray(rawPoints)
+            ? rawPoints.map((p) => String(p).trim()).filter(Boolean)
+            : []
+        }
+      : null;
+
+  return {
+    id: sentence.id,
+    chunks,
+    phrases,
+    translation,
+    grammar
+  };
+}
+
+export function inferAnalyzedMode(payload: AnalyzedSentencePayload): ActivePreprocessMode {
+  if (payload.grammar) return 'deep';
+  if (payload.translation) return 'standard';
+  return 'light';
+}
+
+function normalizeRawChunks(
+  entries: RawChunkEntry[] | string | undefined
+): RawAiChunk[] | undefined {
+  if (typeof entries === 'string') {
+    const parts = entries
+      .split(/\s*\/\s*/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    return parts.length > 0 ? parts.map((text) => ({ text })) : undefined;
+  }
   if (!Array.isArray(entries)) return undefined;
   return entries.map((entry) => {
+    if (typeof entry === 'string') {
+      return { text: entry };
+    }
     if (Array.isArray(entry)) {
       return {
         text: typeof entry[0] === 'string' ? entry[0] : '',
@@ -560,7 +861,7 @@ export function buildBatchAnalysisMessages(
   const systemPrompt = [
     'English Chunk Reading (意群阅读) analyzer for Chinese learners. Output MINIFIED JSON ONLY (no markdown, no explanation, no reasoning).',
     'Rules:',
-    '1. c (chunks): Split each sentence sequentially into natural 2-6 word semantic chunks covering EVERY word unchanged. NEVER break inside a compound noun (e.g. "meeting group") or phrasal verb ("move forward"). Format: [exact_text, concise_zh_gloss(<=10字), brief_role(2-4字 like 主语/谓语/宾语/状语/定语/从句)].',
+    `1. c (chunks): ${CHUNK_SPLITTING_RULE} Format: [exact_text, concise_zh_gloss(<=10字), brief_role(2-4字 like 主语/谓语/宾语/状语/定语/从句)].`,
     '2. p (phrases): Extract ONLY genuinely useful 2-5 word collocations/phrasal verbs/idioms/compound nouns (max 4/sentence, skip trivial combos like "in the"/"of a", NO single words). Format: [exact_text, concise_zh_meaning(<=12字), type(复合名词/动词短语/介词短语/固定搭配/习语)]. Empty [] if none.',
     includeTranslation ? '3. t: Natural fluent Chinese sentence translation.' : '3. Omit t to stay fast and concise.',
     includeGrammar ? '4. g: {"sk":"concise core skeleton","pts":["<=25字要点",...]} (max 3 points).' : '',
@@ -583,6 +884,89 @@ export function buildBatchAnalysisMessages(
   ];
 }
 
+const GLOSSARY_POS_RE =
+  /^(?:vt|vi|adj|adv|prep|conj|pron|art|num|int|aux|modal|det|n|v|a)\.?$/i;
+
+export function normalizeRawGlossary(raw: unknown): ChapterGlossaryEntry[] {
+  if (!Array.isArray(raw)) return [];
+
+  const deduped = new Map<string, ChapterGlossaryEntry>();
+  for (const entry of raw) {
+    let word = '';
+    let lemma = '';
+    let pos = '';
+    let meaning = '';
+    let note = '';
+    let phonetic = '';
+
+    if (Array.isArray(entry)) {
+      word = typeof entry[0] === 'string' ? entry[0].trim() : '';
+      const second = typeof entry[1] === 'string' ? entry[1].trim() : '';
+      const third = typeof entry[2] === 'string' ? entry[2].trim() : '';
+      const fourth = typeof entry[3] === 'string' ? entry[3].trim() : '';
+      const fifth = typeof entry[4] === 'string' ? entry[4].trim() : '';
+
+      if (entry.length === 2) {
+        meaning = second;
+      } else if (second && !GLOSSARY_POS_RE.test(second) && (!third || GLOSSARY_POS_RE.test(third))) {
+        meaning = second;
+        pos = third;
+        note = fourth;
+      } else {
+        pos = second;
+        meaning = third;
+        note = fourth;
+        lemma = fifth;
+      }
+    } else if (entry && typeof entry === 'object') {
+      const obj = entry as Record<string, unknown>;
+      word = String(obj.word ?? obj.w ?? '').trim();
+      lemma = String(obj.lemma ?? obj.l ?? '').trim();
+      pos = String(obj.pos ?? obj.p ?? obj.category ?? '').trim();
+      meaning = String(obj.meaning ?? obj.m ?? '').trim();
+      note = String(obj.note ?? obj.n ?? '').trim();
+      phonetic = String(obj.phonetic ?? obj.ph ?? '').trim();
+    } else {
+      continue;
+    }
+
+    if (!word || !meaning || word.length > 48) continue;
+    const normWord = normalizeLookupToken(word) || word.toLowerCase();
+    const normLemma = normalizeLookupToken(lemma) || normWord;
+
+    const offline = lookupOfflineWord(normLemma) ?? lookupOfflineWord(normWord);
+    const resolvedPhonetic = phonetic || offline?.phonetic || undefined;
+    const resolvedPos = pos || offline?.pos || '语境词表';
+
+    deduped.set(normWord, {
+      word,
+      lemma: lemma || offline?.lemma || normWord,
+      pos: resolvedPos,
+      meaning,
+      note: note || undefined,
+      phonetic: resolvedPhonetic
+    });
+  }
+
+  return Array.from(deduped.values());
+}
+
+export function extractRawGlossary(rawContent: string): ChapterGlossaryEntry[] {
+  for (const candidate of collectJsonCandidates(rawContent)) {
+    try {
+      const parsed = parseJsonCandidate(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as { w?: unknown; glossary?: unknown; words?: unknown };
+        const rawList = obj.w ?? obj.glossary ?? obj.words;
+        if (Array.isArray(rawList)) {
+          return normalizeRawGlossary(rawList);
+        }
+      }
+    } catch {}
+  }
+  return [];
+}
+
 export function buildWebAiBatchPrompt(
   sentences: Array<SentenceToAnalyze & { promptId?: string }>,
   mode: ActivePreprocessMode
@@ -590,10 +974,11 @@ export function buildWebAiBatchPrompt(
   const [sys, usr] = buildBatchAnalysisMessages(sentences, mode);
   return [
     sys.content,
+    `5. w (chapter contextual glossary): ${CHAPTER_GLOSSARY_RULE}`,
     '',
     usr.content,
     '',
-    'IMPORTANT: Keep every sentence "id" unchanged and reply with ONE raw JSON object {"s":[...]} only.'
+    'IMPORTANT: Keep every sentence "id" unchanged, escape any double quotes inside strings as \\" (or use curly quotes “...” / single quotes), and reply with ONE valid JSON object {"s":[...],"w":[["word","pos","本篇语境释义","可选语境提示"]]} only.'
   ].join('\n');
 }
 
@@ -710,34 +1095,7 @@ export function parseBatchAnalysisResponse(
       continue;
     }
 
-    const chunks = alignChunksToTokens(sent.tokens, normalizeRawChunks(raw.c ?? raw.chunks));
-    const phrases = alignPhrasesToTokens(
-      sent.tokens,
-      normalizeRawPhrases(raw.p ?? raw.phrases),
-      true
-    );
-    const rawTrans = raw.t ?? raw.translation;
-    const translation = typeof rawTrans === 'string' && rawTrans.trim() ? rawTrans.trim() : null;
-    const rawGrammar = raw.g ?? raw.grammar;
-    const skeleton = rawGrammar?.sk ?? rawGrammar?.skeleton;
-    const rawPoints = rawGrammar?.pts ?? rawGrammar?.points;
-    const grammar: SentenceGrammar | null =
-      typeof skeleton === 'string' && skeleton.trim()
-        ? {
-            skeleton: skeleton.trim(),
-            points: Array.isArray(rawPoints)
-              ? rawPoints.map((p) => String(p).trim()).filter(Boolean)
-              : []
-          }
-        : null;
-
-    matched.set(sent.id, {
-      id: sent.id,
-      chunks,
-      phrases,
-      translation,
-      grammar
-    });
+    matched.set(sent.id, alignSingleSentenceAnalysis(sent, raw));
   }
 
   return { matched, missing };

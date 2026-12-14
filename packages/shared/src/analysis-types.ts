@@ -49,6 +49,15 @@ export interface SentenceAnalysisResponse {
   latencyMs: number;
 }
 
+export interface ChapterGlossaryEntry {
+  word: string;
+  lemma: string;
+  pos: string;
+  meaning: string;
+  note?: string;
+  phonetic?: string;
+}
+
 export interface PhraseLookupResponse {
   sentenceId: string;
   matchedType: 'phrase' | 'chunk' | 'word';
@@ -56,15 +65,24 @@ export interface PhraseLookupResponse {
   end: number;
   text: string;
   lemma: string;
+  phonetic?: string;
   category: string;
   meaning: string;
   note?: string;
   wordMeaning?: string;
+  dictionaryMeaning?: string;
+  canEnhanceWithAi?: boolean;
   chunk?: SentenceChunk | null;
   phrase?: SentencePhrase | null;
   sentenceTranslation?: string | null;
   sentenceGrammar?: SentenceGrammar | null;
-  source: 'preprocessed' | 'phrase_cache' | 'ai_live' | 'local_fallback';
+  source:
+    | 'preprocessed'
+    | 'chapter_glossary'
+    | 'phrase_cache'
+    | 'offline_dict'
+    | 'ai_live'
+    | 'local_fallback';
   latencyMs: number;
 }
 
@@ -99,4 +117,5 @@ export interface ChapterWebImportResponse {
   remainingPendingInChapter: number;
   totalSentencesInChapter: number;
   chapterStatus: string;
+  glossaryCount?: number;
 }

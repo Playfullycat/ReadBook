@@ -148,6 +148,13 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_training_date ON training_sessions(type, date_key);
       CREATE INDEX IF NOT EXISTS idx_backup_created ON backup_records(created_at DESC);
     `
+  },
+  {
+    version: 2,
+    name: '002_chapter_glossary',
+    sql: `
+      ALTER TABLE chapters ADD COLUMN glossary_json TEXT;
+    `
   }
 ];
 

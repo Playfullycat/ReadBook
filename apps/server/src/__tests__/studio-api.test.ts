@@ -3,6 +3,7 @@ import { loadConfig } from '../config.js';
 import { createDatabase } from '../db/index.js';
 import { createAppWithServices } from '../app.js';
 import { VOCAB_ASSESSMENT_ITEMS } from '../lib/vocab-assessment.js';
+import { computeNovelVocabPlanBudget } from '../services/studio.service.js';
 
 function createMockStudioFetch(): typeof fetch {
   return async (_url, init) => {
@@ -12,7 +13,6 @@ function createMockStudioFetch(): typeof fetch {
     const sys = body.messages?.find((m) => m.role === 'system')?.content || '';
     const usr = body.messages?.find((m) => m.role === 'user')?.content || '';
 
-    // 1) Batch chunk annotation call
     if (usr.includes('Analyze these')) {
       const jsonStart = usr.lastIndexOf('\n[') + 1;
       const inputs = JSON.parse(usr.slice(jsonStart)) as Array<{ id: string; text: string }>;
@@ -50,7 +50,56 @@ function createMockStudioFetch(): typeof fetch {
       );
     }
 
-    // 2) Continue novel chapter
+    if (sys.includes('DO NOT write any chapter prose')) {
+      return new Response(
+        JSON.stringify({
+          model: 'mock-strong',
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  title: 'The Harbor Signal',
+                  description: '一部两步法生成的海港悬疑连载总大纲。',
+                  setting: 'Foggy northern port in autumn',
+                  characters: [
+                    { name: 'Iris', role: '主角', traits: '敏锐的灯塔记录员' },
+                    { name: 'Bram', role: '搭档', traits: '熟悉航道日志的退休船长' }
+                  ],
+                  chapterPlans: [
+                    {
+                      chapter: 1,
+                      title: 'Chapter 1: Signal in the Mist',
+                      events: [
+                        'Iris logs an unscheduled light signal across the bay.',
+                        'She finds a waterproof pouch washed onto the breakwater.',
+                        'Someone watches the lighthouse stairs from the pier.'
+                      ]
+                    },
+                    {
+                      chapter: 2,
+                      title: 'Chapter 2: The Harbor Ledger',
+                      events: [
+                        'Iris visits Bram at the dry dock.',
+                        'They match the pouch stamp to a vanished cargo vessel.',
+                        'A harbor clerk warns them to stop asking questions.'
+                      ]
+                    }
+                  ],
+                  vocabSyllabus: [
+                    { word: 'flicker', meaning: '闪烁', introduceChapter: 1, recycleChapters: [2] },
+                    { word: 'breakwater', meaning: '防波堤', introduceChapter: 1, recycleChapters: [2] },
+                    { word: 'manifest', meaning: '货单', introduceChapter: 2, recycleChapters: [] }
+                  ],
+                  nextPlotHooks: ['先展开海雾中的异常灯号', '聚焦防波堤拾获防水袋的瞬间']
+                })
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
     if (sys.includes('continuing the serialized')) {
       return new Response(
         JSON.stringify({
@@ -75,7 +124,6 @@ function createMockStudioFetch(): typeof fetch {
       );
     }
 
-    // 3) Create serialized novel
     if (sys.includes('serialized novel')) {
       return new Response(
         JSON.stringify({
@@ -108,7 +156,6 @@ function createMockStudioFetch(): typeof fetch {
       );
     }
 
-    // 4) Generate graded article
     return new Response(
       JSON.stringify({
         model: 'mock-strong',
@@ -144,7 +191,6 @@ describe('Stage 6: Vocab Quick Assessment & AI Studio (Articles + Serialized Nov
       const { items } = await wordsRes.json();
       expect(items).toHaveLength(25);
 
-      // Simulate B2 learner: knows all A2/B1/B2, fuzzy on C1, unknown on C2
       const answers = VOCAB_ASSESSMENT_ITEMS.map((item) => ({
         id: item.id,
         known:
@@ -189,7 +235,6 @@ describe('Stage 6: Vocab Quick Assessment & AI Studio (Articles + Serialized Nov
         concurrency: 2
       });
 
-      // Seed a Phrasebook item to verify review phrase weaving
       services.vocabService.createOrUpsertItem({
         text: 'meeting group',
         lemma: 'meeting group',
@@ -202,7 +247,6 @@ describe('Stage 6: Vocab Quick Assessment & AI Studio (Articles + Serialized Nov
         chapterId: null
       });
 
-      // 1) Generate graded article with automatic chunk & phrase annotation
       const artRes = await app.request('/api/studio/articles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -226,7 +270,6 @@ describe('Stage 6: Vocab Quick Assessment & AI Studio (Articles + Serialized Nov
       expect(artCh.chapter.analysisStatus).toBe('done');
       expect(artCh.paragraphs[0].sentences[0].aiChunks?.length).toBeGreaterThanOrEqual(2);
 
-      // 2) Create serialized novel -> Story Bible + Chapter 1 annotated
       const novelRes = await app.request('/api/studio/novels', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -246,7 +289,6 @@ describe('Stage 6: Vocab Quick Assessment & AI Studio (Articles + Serialized Nov
       expect(novelData.book.storyBible.characters).toHaveLength(2);
       expect(novelData.book.storyBible.nextPlotHooks).toHaveLength(3);
 
-      // 3) Continue to Chapter 2 with custom plot hint
       const contRes = await app.request(`/api/studio/novels/${novelData.book.id}/next-chapter`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -262,10 +304,85 @@ describe('Stage 6: Vocab Quick Assessment & AI Studio (Articles + Serialized Nov
       expect(contData.book.chapters[1].title).toBe('Chapter 2: The Hidden Ledger');
       expect(contData.book.storyBible.storySummary).toContain('hidden ledger');
 
-      // Creations list includes both article & novel
       const listRes = await app.request('/api/studio/creations');
       const listData = await listRes.json();
       expect(listData.creations).toHaveLength(2);
+    } finally {
+      dbCtx.close();
+    }
+  });
+
+  it('computes adaptive spaced-repetition vocab budgets and creates a live Master Outline then writes Chapter 1', async () => {
+    expect(computeNovelVocabPlanBudget(6, 500)).toEqual({
+      perChapterNew: 8,
+      perChapterRecycle: 5,
+      totalCoreWords: 48,
+      perChapterTotalMin: 12,
+      perChapterTotalMax: 15
+    });
+    expect(computeNovelVocabPlanBudget(10, 500)).toEqual({
+      perChapterNew: 8,
+      perChapterRecycle: 5,
+      totalCoreWords: 80,
+      perChapterTotalMin: 12,
+      perChapterTotalMax: 15
+    });
+    expect(computeNovelVocabPlanBudget(12, 600)).toEqual({
+      perChapterNew: 9,
+      perChapterRecycle: 5,
+      totalCoreWords: 108,
+      perChapterTotalMin: 13,
+      perChapterTotalMax: 16
+    });
+
+    const config = loadConfig({ dbPath: ':memory:', envAuthPassword: null });
+    const dbCtx = createDatabase(':memory:');
+    const { app, services } = createAppWithServices({
+      config,
+      dbCtx,
+      fetchImpl: createMockStudioFetch()
+    });
+
+    try {
+      services.settingsService.updateAiSettings({
+        baseUrl: 'https://api.mock.local/v1',
+        apiKey: 'sk-mock',
+        fastModel: 'mock-fast',
+        strongModel: 'mock-strong',
+        timeoutMs: 20000,
+        concurrency: 2
+      });
+
+      const outlineRes = await app.request('/api/studio/novels/outline', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          genre: 'mystery',
+          premise: 'A lighthouse keeper intercepts an unscheduled harbor signal',
+          targetChapters: 2,
+          wordsPerChapter: 500,
+          cefrLevel: 'B1',
+          vocabSize: 4500
+        })
+      });
+      expect(outlineRes.status).toBe(201);
+      const outlineData = await outlineRes.json();
+      expect(outlineData.book.totalChapters).toBe(0);
+      expect(outlineData.book.storyBible.chapterPlans).toHaveLength(2);
+      expect(outlineData.book.storyBible.vocabSyllabus).toHaveLength(3);
+
+      const ch1Res = await app.request(`/api/studio/novels/${outlineData.book.id}/next-chapter`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          directionHint: '先展开海雾中的异常灯号',
+          annotateChunks: true
+        })
+      });
+      expect(ch1Res.status).toBe(201);
+      const ch1Data = await ch1Res.json();
+      expect(ch1Data.newChapterIndex).toBe(0);
+      expect(ch1Data.book.totalChapters).toBe(1);
     } finally {
       dbCtx.close();
     }

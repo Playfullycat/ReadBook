@@ -305,7 +305,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mode: input.mode ?? 'standard', force: input.force ?? false })
     }),
-  lookupPhrase: (input: PhraseLookupInput) =>
+  lookupPhrase: (
+    input: Omit<PhraseLookupInput, 'preferWordOnly' | 'forceAi'> & {
+      preferWordOnly?: boolean;
+      forceAi?: boolean;
+    }
+  ) =>
     request<PhraseLookupResponse>('/api/analysis/lookup', {
       method: 'POST',
       body: JSON.stringify(input)
@@ -426,6 +431,11 @@ export const api = {
   listStudioCreations: () => request<{ creations: BookDetail[] }>('/api/studio/creations'),
   generateStudioArticle: (input: GenerateArticleInput) =>
     request<{ book: BookDetail; usedReviewPhrases: string[] }>('/api/studio/articles', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    }),
+  createStudioNovelOutline: (input: CreateNovelInput) =>
+    request<{ book: BookDetail; usedReviewPhrases: string[] }>('/api/studio/novels/outline', {
       method: 'POST',
       body: JSON.stringify(input)
     }),

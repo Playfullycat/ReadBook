@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   joinTokens,
   splitIndicesToChunks,
+  type ChapterGlossaryEntry,
   type ChapterWebImportInput,
   type ChapterWebImportResponse,
   type ChapterWebPromptInput,
@@ -24,6 +25,7 @@ import {
   analyzeSentencesBatchWithAi,
   buildLocalFallbackAnalysis,
   buildWebAiBatchPrompt,
+  extractRawGlossary,
   lookupSpanWithAi,
   meetsAnalysisLevel,
   parseBatchAnalysisResponse,
@@ -33,6 +35,11 @@ import {
 } from '../lib/chunk-analyzer.js';
 import { enhanceCritiqueWithAi, evaluateChunkSplits } from '../lib/chunk-critique.js';
 import { detectLocalPhrasesInTokens } from '../lib/local-phrases.js';
+import {
+  lookupOfflineWord,
+  normalizeLookupToken,
+  resolveWordCandidateLemmas
+} from '../lib/offline-dictionary.js';
 
 interface SentenceDbRow {
   id: string;
@@ -77,11 +84,14 @@ function mapSentenceRow(row: SentenceDbRow): SentenceRecord {
   };
 }
 
+function isKeylessLocalEndpoint(baseUrl: string): boolean {
+  return /localhost|127\.0\.0\.1|ollama|host\.docker\.internal/i.test(baseUrl);
+}
+
 export function isAiReady(ai: AiRuntimeConfig): boolean {
   if (!ai.baseUrl.trim()) return false;
   if (ai.apiKey.trim().length > 0) return true;
-  // Local Ollama / self-hosted endpoints often do not require an API key
-  return /localhost|127\.0\.0\.1|ollama|host\.docker\.internal/i.test(ai.baseUrl);
+  return isKeylessLocalEndpoint(ai.baseUrl);
 }
 
 export class AnalysisService {
@@ -306,6 +316,71 @@ export class AnalysisService {
       .run(crypto.randomUUID(), normalizedPhrase, contextHash, JSON.stringify(payload));
   }
 
+  private getChapterGlossary(chapterId: string): ChapterGlossaryEntry[] {
+    const row = this.dbCtx.db
+      .prepare('SELECT glossary_json FROM chapters WHERE id = ?')
+      .get(chapterId) as { glossary_json: string | null } | undefined;
+    if (!row?.glossary_json) return [];
+    const parsed = safeParseJson<ChapterGlossaryEntry[]>(row.glossary_json);
+    return Array.isArray(parsed) ? parsed : [];
+  }
+
+  private mergeChapterGlossary(chapterId: string, incoming: ChapterGlossaryEntry[]): number {
+    if (incoming.length === 0) return 0;
+    const existing = this.getChapterGlossary(chapterId);
+    const merged = new Map<string, ChapterGlossaryEntry>();
+
+    for (const entry of existing) {
+      const key = normalizeLookupToken(entry.word) || entry.word.toLowerCase();
+      if (key) merged.set(key, entry);
+    }
+    for (const entry of incoming) {
+      const key = normalizeLookupToken(entry.word) || entry.word.toLowerCase();
+      if (!key) continue;
+      const prev = merged.get(key);
+      merged.set(key, {
+        ...entry,
+        phonetic: entry.phonetic || prev?.phonetic
+      });
+    }
+
+    const list = Array.from(merged.values());
+    this.dbCtx.db
+      .prepare(`UPDATE chapters SET glossary_json = ?, updated_at = datetime('now') WHERE id = ?`)
+      .run(JSON.stringify(list), chapterId);
+    return incoming.length;
+  }
+
+  private findGlossaryMatch(
+    glossary: ChapterGlossaryEntry[],
+    token: string
+  ): ChapterGlossaryEntry | null {
+    if (glossary.length === 0) return null;
+    const candidates = resolveWordCandidateLemmas(token);
+    if (candidates.length === 0) return null;
+
+    const exact = candidates[0];
+    for (const entry of glossary) {
+      const w = normalizeLookupToken(entry.word);
+      const l = normalizeLookupToken(entry.lemma);
+      if (w === exact || l === exact) {
+        return entry;
+      }
+    }
+
+    const lemmaSet = new Set(candidates.slice(1));
+    if (lemmaSet.size === 0) return null;
+
+    for (const entry of glossary) {
+      const w = normalizeLookupToken(entry.word);
+      const l = normalizeLookupToken(entry.lemma);
+      if ((w && lemmaSet.has(w)) || (l && lemmaSet.has(l))) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
   async lookupPhraseOrWord(input: PhraseLookupInput): Promise<PhraseLookupResponse> {
     const startedAt = Date.now();
     const sentence = this.getSentenceRecord(input.sentenceId);
@@ -331,8 +406,17 @@ export class AnalysisService {
       input.spanEnd !== undefined &&
       input.spanEnd >= input.spanStart &&
       input.spanEnd < tokens.length;
+    const forceAi = Boolean(input.forceAi);
+    const ai = this.settingsService.getAiRuntimeConfig();
+    const aiReady = isAiReady(ai);
 
-    if (!hasCustomSpan && !input.preferWordOnly && sentence.phrases && sentence.phrases.length > 0) {
+    if (
+      !hasCustomSpan &&
+      !input.preferWordOnly &&
+      !forceAi &&
+      sentence.phrases &&
+      sentence.phrases.length > 0
+    ) {
       const hit = sentence.phrases.find(
         (p) => input.tokenIndex >= p.start && input.tokenIndex <= p.end
       );
@@ -347,6 +431,7 @@ export class AnalysisService {
           category: hit.type,
           meaning: hit.meaning,
           note: hit.note,
+          canEnhanceWithAi: false,
           chunk: findChunk(input.tokenIndex),
           phrase: hit,
           sentenceTranslation: sentence.translation,
@@ -360,6 +445,7 @@ export class AnalysisService {
     const spanStart = hasCustomSpan ? input.spanStart! : Math.min(input.tokenIndex, tokens.length - 1);
     const spanEnd = hasCustomSpan ? input.spanEnd! : spanStart;
     const targetText = joinTokens(tokens.slice(spanStart, spanEnd + 1));
+    const isSingleToken = !hasCustomSpan || spanStart === spanEnd;
 
     const normalizedKey = `${input.preferWordOnly ? 'w:' : 'p:'}${targetText.toLowerCase().trim()}`;
     const contextHash = crypto
@@ -368,26 +454,32 @@ export class AnalysisService {
       .digest('hex')
       .slice(0, 16);
 
-    const cached = this.getPhraseCache(normalizedKey, contextHash);
-    if (cached) {
-      return {
-        ...cached,
-        sentenceId: sentence.id,
-        chunk: findChunk(spanStart),
-        sentenceTranslation: sentence.translation,
-        sentenceGrammar: sentence.grammar,
-        source: 'phrase_cache',
-        latencyMs: Date.now() - startedAt
-      };
+    if (!forceAi) {
+      const cached = this.getPhraseCache(normalizedKey, contextHash);
+      if (cached) {
+        const phonetic =
+          cached.phonetic ||
+          (isSingleToken ? lookupOfflineWord(cached.lemma || targetText)?.phonetic : undefined);
+        return {
+          ...cached,
+          phonetic: phonetic || undefined,
+          sentenceId: sentence.id,
+          canEnhanceWithAi: false,
+          chunk: findChunk(spanStart),
+          sentenceTranslation: sentence.translation,
+          sentenceGrammar: sentence.grammar,
+          source: 'phrase_cache',
+          latencyMs: Date.now() - startedAt
+        };
+      }
     }
 
-    const ai = this.settingsService.getAiRuntimeConfig();
-    if (!hasCustomSpan && !input.preferWordOnly) {
+    if (!hasCustomSpan && !input.preferWordOnly && !forceAi) {
       const localPhrases = detectLocalPhrasesInTokens(tokens);
       const localHit = localPhrases.find(
         (p) => input.tokenIndex >= p.start && input.tokenIndex <= p.end
       );
-      if (localHit && !isAiReady(ai)) {
+      if (localHit) {
         return {
           sentenceId: sentence.id,
           matchedType: 'phrase',
@@ -398,6 +490,7 @@ export class AnalysisService {
           category: localHit.type,
           meaning: localHit.meaning,
           note: localHit.note,
+          canEnhanceWithAi: aiReady,
           chunk: findChunk(input.tokenIndex),
           phrase: localHit,
           sentenceTranslation: sentence.translation,
@@ -408,8 +501,66 @@ export class AnalysisService {
       }
     }
 
-    if (!isAiReady(ai)) {
-      throw new Error('尚未配置 AI API Key，请前往「系统设置」配置接口，或点击内置高频词组体验离线识别');
+    if (isSingleToken && !forceAi) {
+      const glossaryHit = this.findGlossaryMatch(
+        this.getChapterGlossary(sentence.chapterId),
+        targetText
+      );
+      if (glossaryHit) {
+        const offline =
+          lookupOfflineWord(glossaryHit.lemma || targetText) ?? lookupOfflineWord(targetText);
+        return {
+          sentenceId: sentence.id,
+          matchedType: 'word',
+          start: spanStart,
+          end: spanEnd,
+          text: targetText,
+          lemma: glossaryHit.lemma || glossaryHit.word,
+          phonetic: glossaryHit.phonetic || offline?.phonetic || undefined,
+          category: glossaryHit.pos || '语境词表',
+          meaning: glossaryHit.meaning,
+          note: glossaryHit.note,
+          dictionaryMeaning:
+            offline && offline.meaning !== glossaryHit.meaning ? offline.meaning : undefined,
+          canEnhanceWithAi: aiReady,
+          chunk: findChunk(spanStart),
+          phrase: null,
+          sentenceTranslation: sentence.translation,
+          sentenceGrammar: sentence.grammar,
+          source: 'chapter_glossary',
+          latencyMs: Date.now() - startedAt
+        };
+      }
+
+      const offlineHit = lookupOfflineWord(targetText);
+      if (offlineHit) {
+        return {
+          sentenceId: sentence.id,
+          matchedType: 'word',
+          start: spanStart,
+          end: spanEnd,
+          text: targetText,
+          lemma: offlineHit.lemma,
+          phonetic: offlineHit.phonetic || undefined,
+          category: offlineHit.pos,
+          meaning: offlineHit.meaning,
+          canEnhanceWithAi: aiReady,
+          chunk: findChunk(spanStart),
+          phrase: null,
+          sentenceTranslation: sentence.translation,
+          sentenceGrammar: sentence.grammar,
+          source: 'offline_dict',
+          latencyMs: Date.now() - startedAt
+        };
+      }
+    }
+
+    if (!aiReady) {
+      throw new Error(
+        hasCustomSpan
+          ? '尚未配置 AI API Key，自定义多词选区解析请前往「系统设置」配置模型接口'
+          : '离线词典未收录该词，如需深度语境解析请前往「系统设置」配置 AI API Key'
+      );
     }
 
     const aiRes = await lookupSpanWithAi({
@@ -460,6 +611,11 @@ export class AnalysisService {
       }
     }
 
+    const aiPhonetic =
+      !matchedPhrase && isSingleToken
+        ? lookupOfflineWord(aiRes.lemma || targetText)?.phonetic || undefined
+        : undefined;
+
     const response: PhraseLookupResponse = {
       sentenceId: sentence.id,
       matchedType: matchedPhrase ? 'phrase' : hasCustomSpan && spanEnd > spanStart ? 'phrase' : 'word',
@@ -467,10 +623,12 @@ export class AnalysisService {
       end: matchedEnd,
       text: matchedPhrase ? matchedPhrase.text : aiRes.text,
       lemma: aiRes.lemma,
+      phonetic: aiPhonetic,
       category: aiRes.category,
       meaning: aiRes.meaning,
       note: aiRes.note,
       wordMeaning: aiRes.wordMeaning,
+      canEnhanceWithAi: false,
       chunk: findChunk(matchedStart),
       phrase: matchedPhrase,
       sentenceTranslation: sentence.translation,
@@ -761,7 +919,9 @@ export class AnalysisService {
     }
 
     const force = Boolean(input.force);
+    const incomingGlossary = extractRawGlossary(input.rawResponse);
     let importedCount = 0;
+    let glossaryCount = 0;
     let chapterStatus = 'none';
     const db = this.dbCtx.db;
 
@@ -772,6 +932,9 @@ export class AnalysisService {
         if (saved) {
           importedCount += 1;
         }
+      }
+      if (incomingGlossary.length > 0) {
+        glossaryCount = this.mergeChapterGlossary(chapter.id, incomingGlossary);
       }
       const recomputed = this.recomputeChapterAndBookStatus(chapter.id);
       chapterStatus = recomputed?.chapterStatus ?? 'none';
@@ -798,7 +961,8 @@ export class AnalysisService {
       requestedCount: targetSentences.length,
       remainingPendingInChapter,
       totalSentencesInChapter: sentences.length,
-      chapterStatus
+      chapterStatus,
+      glossaryCount
     };
   }
 }

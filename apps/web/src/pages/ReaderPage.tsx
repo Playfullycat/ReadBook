@@ -1832,7 +1832,7 @@ export function ReaderPage() {
                           bookId,
                           params: {
                             directionHint: nextDirectionHint.trim(),
-                            annotateChunks: false
+                            annotateChunks: true
                           }
                         },
                         onCompleted: (res) => {
@@ -1931,6 +1931,8 @@ export function ReaderPage() {
           }}
           bookId={bookId}
           chapterId={chapter.id}
+          chapterGlossary={chapterQuery.data?.glossary}
+          hasAiKey={Boolean(settingsQuery.data?.ai.hasApiKey)}
           onSpeak={speakText}
           onClose={() => setLookupTarget(null)}
           onOpenSentenceDrawer={(sent) => setDrawerSentenceId(sent.id)}

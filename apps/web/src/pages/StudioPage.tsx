@@ -5,6 +5,7 @@ import {
   DEFAULT_VOCAB_PROFILE,
   type ArticleStyle,
   type CefrLevel,
+  type CreateNovelInput,
   type NovelGenre,
   type StudioWebImportResponse,
   type VocabProfile
@@ -12,8 +13,10 @@ import {
 import {
   Sparkles,
   BookOpen,
+  BookMarked,
   FileText,
   GraduationCap,
+  ListChecks,
   Loader2,
   AlertCircle,
   CheckCircle2,
@@ -58,6 +61,13 @@ const NOVEL_GENRES: Array<{ id: NovelGenre; label: string; desc: string }> = [
   { id: 'slice_of_life', label: '温暖治愈', desc: '日常羁绊、旅行与细腻生活感' }
 ];
 
+function estimateVocabBudget(targetChapters: number, wordsPerChapter: number) {
+  const perChapterNew = Math.max(5, Math.min(10, Math.round(wordsPerChapter / 65)));
+  const perChapterRecycle = Math.max(3, Math.min(6, Math.round(perChapterNew * 0.6)));
+  const totalCoreWords = Math.max(24, Math.min(120, Math.round(perChapterNew * targetChapters)));
+  return { perChapterNew, perChapterRecycle, totalCoreWords };
+}
+
 export function StudioPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -87,6 +97,7 @@ export function StudioPage() {
     text: string;
     bookId?: string;
     chapterIndex?: number;
+    outlineBookId?: string;
   } | null>(null);
 
   const settingsQuery = useQuery({
@@ -137,6 +148,29 @@ export function StudioPage() {
     }
   });
 
+  const createNovelOutlineMutation = useMutation({
+    mutationFn: api.createStudioNovelOutline,
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ['studio-creations'] });
+      queryClient.invalidateQueries({ queryKey: ['books'] });
+      const vocabCount = res.book.storyBible?.vocabSyllabus?.length ?? 0;
+      setNovelTitle('');
+      setNovelPremise('');
+      setExpandedBibleId(res.book.id);
+      setFeedback({
+        type: 'ok',
+        text: `《${res.book.title}》总控大纲与全书词表（${vocabCount} 词）已保存！下一步可立即逐章写作。`,
+        outlineBookId: res.book.id
+      });
+    },
+    onError: (err) => {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : '生成总控大纲失败'
+      });
+    }
+  });
+
   const createNovelMutation = useMutation({
     mutationFn: api.createStudioNovel,
     onSuccess: (res) => {
@@ -163,7 +197,7 @@ export function StudioPage() {
     mutationFn: ({ bookId, directionHint }: { bookId: string; directionHint: string }) =>
       api.continueStudioNovel(bookId, {
         directionHint,
-        annotateChunks: true
+        annotateChunks
       }),
     onMutate: ({ bookId }) => {
       setContinuingBookId(bookId);
@@ -177,7 +211,10 @@ export function StudioPage() {
       setDirectionHints((prev) => ({ ...prev, [res.book.id]: '' }));
       setFeedback({
         type: 'ok',
-        text: `《${res.book.title}》已续写至第 ${res.newChapterIndex + 1} 章！`,
+        text:
+          res.newChapterIndex === 0
+            ? `《${res.book.title}》第 1 章已创作完成！`
+            : `《${res.book.title}》已续写至第 ${res.newChapterIndex + 1} 章！`,
         bookId: res.book.id,
         chapterIndex: res.newChapterIndex
       });
@@ -197,6 +234,19 @@ export function StudioPage() {
     saveProfileMutation.mutate(next);
   };
 
+  const buildNovelInput = (): CreateNovelInput => ({
+    genre: novelGenre,
+    title: novelTitle.trim(),
+    premise: novelPremise.trim(),
+    targetChapters,
+    wordsPerChapter,
+    cefrLevel: profile.cefrLevel,
+    vocabSize: profile.vocabSize,
+    targetUnknownRatio: profile.targetUnknownRatio,
+    includeReviewPhrases: profile.includeReviewPhrases,
+    annotateChunks
+  });
+
   const handleWebStudioCompleted = (res: StudioWebImportResponse) => {
     queryClient.invalidateQueries({ queryKey: ['studio-creations'] });
     queryClient.invalidateQueries({ queryKey: ['books'] });
@@ -204,23 +254,36 @@ export function StudioPage() {
 
     const phraseNote =
       res.usedReviewPhrases.length > 0
-        ? `（已融入复习词组：${res.usedReviewPhrases.join('、')}）`
+        ? `（已命中目标/复习词：${res.usedReviewPhrases.join('、')}）`
         : '';
+    const importedChapter = res.book.chapters[res.chapterIndex];
+    const preprocessedNote =
+      importedChapter?.analysisStatus === 'done' ? '（已完成意群、词组与译文预处理）' : '';
 
     if (res.kind === 'article') {
       setTopic('');
       setFeedback({
         type: 'ok',
-        text: `已导入《${res.book.title}》（${res.book.wordCount} 词）${phraseNote}`,
+        text: `已导入《${res.book.title}》（${res.book.wordCount} 词）${preprocessedNote}${phraseNote}`,
         bookId: res.book.id,
         chapterIndex: res.chapterIndex
+      });
+    } else if (res.kind === 'novel_outline') {
+      const vocabCount = res.book.storyBible?.vocabSyllabus?.length ?? 0;
+      setNovelTitle('');
+      setNovelPremise('');
+      setExpandedBibleId(res.book.id);
+      setFeedback({
+        type: 'ok',
+        text: `《${res.book.title}》总控大纲与全书词表（${vocabCount} 词）已保存！下一步可立即逐章写作。`,
+        outlineBookId: res.book.id
       });
     } else if (res.kind === 'novel_create') {
       setNovelTitle('');
       setNovelPremise('');
       setFeedback({
         type: 'ok',
-        text: `连载小说《${res.book.title}》第 1 章及 Story Bible 已导入完成！${phraseNote}`,
+        text: `连载小说《${res.book.title}》第 1 章及 Story Bible 已导入完成！${preprocessedNote}${phraseNote}`,
         bookId: res.book.id,
         chapterIndex: res.chapterIndex
       });
@@ -228,7 +291,10 @@ export function StudioPage() {
       setDirectionHints((prev) => ({ ...prev, [res.book.id]: '' }));
       setFeedback({
         type: 'ok',
-        text: `《${res.book.title}》已续写至第 ${res.chapterIndex + 1} 章！${phraseNote}`,
+        text:
+          res.chapterIndex === 0
+            ? `《${res.book.title}》第 1 章已导入完成！${preprocessedNote}${phraseNote}`
+            : `《${res.book.title}》已续写至第 ${res.chapterIndex + 1} 章！${preprocessedNote}${phraseNote}`,
         bookId: res.book.id,
         chapterIndex: res.chapterIndex
       });
@@ -237,8 +303,28 @@ export function StudioPage() {
     setWebAiTarget(null);
   };
 
+  const openWebChapterWriter = (bookId: string, directionHint: string) => {
+    setFeedback(null);
+    setWebAiTarget({
+      type: 'studio',
+      task: {
+        kind: 'novel_continue',
+        bookId,
+        params: {
+          directionHint,
+          annotateChunks
+        }
+      },
+      onCompleted: handleWebStudioCompleted
+    });
+  };
+
   const creations = creationsQuery.data?.creations ?? [];
-  const isGenerating = generateArticleMutation.isPending || createNovelMutation.isPending;
+  const isGenerating =
+    generateArticleMutation.isPending ||
+    createNovelOutlineMutation.isPending ||
+    createNovelMutation.isPending;
+  const vocabBudget = estimateVocabBudget(targetChapters, wordsPerChapter);
 
   return (
     <div className="space-y-7 pb-12">
@@ -520,21 +606,27 @@ export function StudioPage() {
             onSubmit={(e) => {
               e.preventDefault();
               setFeedback(null);
-              createNovelMutation.mutate({
-                genre: novelGenre,
-                title: novelTitle.trim(),
-                premise: novelPremise.trim(),
-                targetChapters,
-                wordsPerChapter,
-                cefrLevel: profile.cefrLevel,
-                vocabSize: profile.vocabSize,
-                targetUnknownRatio: profile.targetUnknownRatio,
-                includeReviewPhrases: profile.includeReviewPhrases,
-                annotateChunks
-              });
+              createNovelOutlineMutation.mutate(buildNovelInput());
             }}
             className="space-y-5"
           >
+            <div
+              className="rounded-xl p-3.5 border text-xs leading-relaxed space-y-1"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                borderColor: 'var(--border-subtle)'
+              }}
+            >
+              <div className="font-bold flex items-center gap-1.5" style={{ color: 'var(--accent-primary)' }}>
+                <ListChecks className="w-4 h-4 shrink-0" />
+                <span>推荐两步法连载：先锁总控大纲与词表，再逐章精写</span>
+              </div>
+              <p className="m-0 text-secondary">
+                <strong>第 1 步</strong>：1 次调用锁定全书人物、分章总控大纲（每章 3–4 个关键事件）与间隔重复目标词表（按章数和字数自动配额，每章约 8–15 个目标词）；
+                <strong>第 2 步</strong>：每次精写 1 章（约 400–600 词），自动带入本章事件与新词/复现词，并同步产出 3–7 词意群切分、词组、译文与语法预处理。
+              </p>
+            </div>
+
             <div className="space-y-2">
               <div className="text-xs font-semibold text-secondary">选择小说题材</div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
@@ -559,50 +651,67 @@ export function StudioPage() {
               </div>
             </div>
 
-            <div className="grid sm:grid-cols-3 gap-3.5">
-              <div className="space-y-1.5">
-                <label htmlFor="novel-title" className="block text-xs font-medium text-secondary">
-                  书名（选填，留空由 AI 取名）
-                </label>
-                <input
-                  id="novel-title"
-                  type="text"
-                  value={novelTitle}
-                  onChange={(e) => setNovelTitle(e.target.value)}
-                  placeholder="留空自动构思"
-                  className="input-editorial"
-                />
+            <div className="space-y-2.5">
+              <div className="grid sm:grid-cols-3 gap-3.5">
+                <div className="space-y-1.5">
+                  <label htmlFor="novel-title" className="block text-xs font-medium text-secondary">
+                    书名（选填，留空由 AI 取名）
+                  </label>
+                  <input
+                    id="novel-title"
+                    type="text"
+                    value={novelTitle}
+                    onChange={(e) => setNovelTitle(e.target.value)}
+                    placeholder="留空自动构思"
+                    className="input-editorial"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="novel-chapters" className="block text-xs font-medium text-secondary">
+                    计划连载章数：{targetChapters} 章
+                  </label>
+                  <input
+                    id="novel-chapters"
+                    type="range"
+                    min={3}
+                    max={15}
+                    value={targetChapters}
+                    onChange={(e) => setTargetChapters(Number(e.target.value))}
+                    className="w-full accent-teal-700 cursor-pointer mt-2"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="novel-words" className="block text-xs font-medium text-secondary">
+                    每章约 {wordsPerChapter} 词
+                  </label>
+                  <input
+                    id="novel-words"
+                    type="range"
+                    min={300}
+                    max={1000}
+                    step={100}
+                    value={wordsPerChapter}
+                    onChange={(e) => setWordsPerChapter(Number(e.target.value))}
+                    className="w-full accent-teal-700 cursor-pointer mt-2"
+                  />
+                </div>
               </div>
 
-              <div className="space-y-1.5">
-                <label htmlFor="novel-chapters" className="block text-xs font-medium text-secondary">
-                  计划连载章数：{targetChapters} 章
-                </label>
-                <input
-                  id="novel-chapters"
-                  type="range"
-                  min={3}
-                  max={15}
-                  value={targetChapters}
-                  onChange={(e) => setTargetChapters(Number(e.target.value))}
-                  className="w-full accent-teal-700 cursor-pointer mt-2"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="novel-words" className="block text-xs font-medium text-secondary">
-                  每章约 {wordsPerChapter} 词
-                </label>
-                <input
-                  id="novel-words"
-                  type="range"
-                  min={300}
-                  max={1000}
-                  step={100}
-                  value={wordsPerChapter}
-                  onChange={(e) => setWordsPerChapter(Number(e.target.value))}
-                  className="w-full accent-teal-700 cursor-pointer mt-2"
-                />
+              <div
+                className="rounded-xl px-3.5 py-2 border text-xs flex flex-wrap items-center gap-2"
+                style={{
+                  backgroundColor: 'var(--bg-canvas)',
+                  borderColor: 'var(--border-subtle)'
+                }}
+              >
+                <BookMarked className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                <span className="text-secondary">
+                  预计规划全书约 <strong className="text-primary">{vocabBudget.totalCoreWords}</strong> 个核心目标词 · 每章引入{' '}
+                  <strong className="text-primary">{vocabBudget.perChapterNew}</strong> 词 + 复现{' '}
+                  <strong className="text-primary">{vocabBudget.perChapterRecycle}</strong> 词
+                </span>
               </div>
             </div>
 
@@ -627,54 +736,90 @@ export function StudioPage() {
                 onChange={(e) => setAnnotateChunks(e.target.checked)}
                 className="accent-teal-700 w-4 h-4 cursor-pointer"
               />
-              <span>自动为第一章完成意群切分与词组标注（生成即可直接意群阅读）</span>
+              <span>写作章节时自动完成 3–7 词意群切分、词组、译文与语法预处理（生成即秒开）</span>
             </label>
 
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button type="submit" disabled={isGenerating} className="btn-primary py-2.5 px-6">
-                {createNovelMutation.isPending ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>正在构建 Story Bible 并创作第 1 章...</span>
-                  </>
-                ) : (
-                  <>
-                    <Wand2 className="w-4 h-4" />
-                    <span>创建连载小说并生成第 1 章</span>
-                  </>
-                )}
-              </button>
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => {
+                    setFeedback(null);
+                    setWebAiTarget({
+                      type: 'studio',
+                      task: {
+                        kind: 'novel_outline',
+                        params: buildNovelInput()
+                      },
+                      onCompleted: handleWebStudioCompleted
+                    });
+                  }}
+                  className="btn-primary py-2.5 px-5"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>第 1 步：网页 AI 定总控大纲与词表（免 Key 推荐）</span>
+                </button>
 
-              <button
-                type="button"
-                disabled={isGenerating}
-                onClick={() => {
-                  setFeedback(null);
-                  setWebAiTarget({
-                    type: 'studio',
-                    task: {
-                      kind: 'novel_create',
-                      params: {
-                        genre: novelGenre,
-                        title: novelTitle.trim(),
-                        premise: novelPremise.trim(),
-                        targetChapters,
-                        wordsPerChapter,
-                        cefrLevel: profile.cefrLevel,
-                        vocabSize: profile.vocabSize,
-                        targetUnknownRatio: profile.targetUnknownRatio,
-                        includeReviewPhrases: profile.includeReviewPhrases,
-                        annotateChunks
-                      }
-                    },
-                    onCompleted: handleWebStudioCompleted
-                  });
-                }}
-                className="btn-secondary py-2.5 px-5"
-              >
-                <Sparkles className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
-                <span>网页 AI 免 Key 创建</span>
-              </button>
+                <button type="submit" disabled={isGenerating} className="btn-secondary py-2.5 px-5">
+                  {createNovelOutlineMutation.isPending ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>正在生成总控大纲与词表...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ListChecks className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
+                      <span>第 1 步：API 定总控大纲</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted pt-0.5">
+                <span>快捷一步模式：</span>
+                <button
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => {
+                    setFeedback(null);
+                    createNovelMutation.mutate(buildNovelInput());
+                  }}
+                  className="btn-secondary py-1.5 px-3 text-xs"
+                >
+                  {createNovelMutation.isPending ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>正在一步创建并写第 1 章...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Wand2 className="w-3.5 h-3.5" />
+                      <span>直接一步创建 + 第 1 章（API）</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => {
+                    setFeedback(null);
+                    setWebAiTarget({
+                      type: 'studio',
+                      task: {
+                        kind: 'novel_create',
+                        params: buildNovelInput()
+                      },
+                      onCompleted: handleWebStudioCompleted
+                    });
+                  }}
+                  className="btn-secondary py-1.5 px-3 text-xs"
+                >
+                  <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                  <span>直接一步创建 + 第 1 章（网页 AI）</span>
+                </button>
+              </div>
             </div>
           </form>
         )}
@@ -696,7 +841,38 @@ export function StudioPage() {
               <span>{feedback.text}</span>
             </div>
 
-            {feedback.bookId && (
+            {feedback.outlineBookId && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openWebChapterWriter(feedback.outlineBookId!, '')}
+                  className="btn-primary py-1.5 px-3.5 text-xs"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>立即写第 1 章（网页 AI 免 Key）</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={continuingBookId === feedback.outlineBookId}
+                  onClick={() =>
+                    continueNovelMutation.mutate({
+                      bookId: feedback.outlineBookId!,
+                      directionHint: ''
+                    })
+                  }
+                  className="btn-secondary py-1.5 px-3 text-xs"
+                >
+                  {continuingBookId === feedback.outlineBookId ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Wand2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>API 写第 1 章</span>
+                </button>
+              </div>
+            )}
+
+            {feedback.bookId && !feedback.outlineBookId && (
               <button
                 type="button"
                 onClick={() => navigate(`/read/${feedback.bookId}/${feedback.chapterIndex ?? 0}`)}
@@ -741,10 +917,19 @@ export function StudioPage() {
           <div className="space-y-4">
             {creations.map((item) => {
               const isNovel = item.sourceType === 'ai_novel';
+              const isOutlineOnly = isNovel && item.totalChapters === 0;
               const bible = item.storyBible;
               const isExpanded = expandedBibleId === item.id;
               const isContinuing = continuingBookId === item.id;
               const hint = directionHints[item.id] ?? '';
+              const nextNum = item.totalChapters + 1;
+              const nextChapterPlan = bible?.chapterPlans?.find((p) => p.chapter === nextNum);
+              const nextNewVocab =
+                bible?.vocabSyllabus?.filter((v) => v.introduceChapter === nextNum) ?? [];
+              const nextRecycleVocab =
+                bible?.vocabSyllabus?.filter((v) => v.recycleChapters.includes(nextNum)) ?? [];
+              const hasStructuredPlan =
+                Boolean(bible?.chapterPlans?.length) || Boolean(bible?.vocabSyllabus?.length);
 
               return (
                 <article
@@ -764,6 +949,11 @@ export function StudioPage() {
                         >
                           {isNovel ? 'AI 连载小说' : 'AI 分级文章'}
                         </span>
+                        {isOutlineOnly && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full text-[color:var(--tone-warn)] bg-amber-500/15">
+                            已定总控大纲 · 待写第 1 章
+                          </span>
+                        )}
                         {item.levelTag && (
                           <span
                             className="text-[10px] font-medium px-2 py-0.5 rounded-full text-secondary"
@@ -773,7 +963,11 @@ export function StudioPage() {
                           </span>
                         )}
                         <span className="text-[11px] text-muted">
-                          已生成 {item.totalChapters} 章 · {item.wordCount.toLocaleString()} 词
+                          {isOutlineOnly
+                            ? `0 / ${bible?.targetChapters ?? 0} 章`
+                            : isNovel && bible?.targetChapters
+                              ? `已生成 ${item.totalChapters} / ${bible.targetChapters} 章 · ${item.wordCount.toLocaleString()} 词`
+                              : `已生成 ${item.totalChapters} 章 · ${item.wordCount.toLocaleString()} 词`}
                         </span>
                       </div>
 
@@ -792,8 +986,20 @@ export function StudioPage() {
                           onClick={() => setExpandedBibleId(isExpanded ? null : item.id)}
                           className="btn-secondary py-1.5 px-3 text-xs"
                         >
-                          <Users className="w-3.5 h-3.5" />
-                          <span>设定集</span>
+                          {hasStructuredPlan ? (
+                            <ListChecks className="w-3.5 h-3.5" />
+                          ) : (
+                            <Users className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {isOutlineOnly
+                              ? isExpanded
+                                ? '收起大纲与词表'
+                                : '展开大纲与词表'
+                              : hasStructuredPlan
+                                ? '大纲与设定集'
+                                : '设定集'}
+                          </span>
                           {isExpanded ? (
                             <ChevronUp className="w-3.5 h-3.5" />
                           ) : (
@@ -801,20 +1007,22 @@ export function StudioPage() {
                           )}
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => navigate(`/read/${item.id}/${item.lastChapterIndex}`)}
-                        className="btn-primary py-1.5 px-3.5 text-xs"
-                      >
-                        <span>进入阅读</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      </button>
+                      {!isOutlineOnly && (
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/read/${item.id}/${item.lastChapterIndex}`)}
+                          className="btn-primary py-1.5 px-3.5 text-xs"
+                        >
+                          <span>进入阅读</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
                   {isNovel && bible && isExpanded && (
                     <div
-                      className="rounded-xl p-4 border space-y-2.5 text-xs"
+                      className="rounded-xl p-4 border space-y-3.5 text-xs"
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
                         borderColor: 'var(--border-subtle)'
@@ -845,10 +1053,134 @@ export function StudioPage() {
                           </div>
                         </div>
                       )}
-                      <div>
-                        <span className="font-semibold text-secondary">前情摘要：</span>
-                        <span className="text-secondary">{bible.storySummary}</span>
-                      </div>
+                      {bible.storySummary && (
+                        <div>
+                          <span className="font-semibold text-secondary">前情摘要：</span>
+                          <span className="text-secondary">{bible.storySummary}</span>
+                        </div>
+                      )}
+                      {bible.lastChapterSummary &&
+                        bible.lastChapterSummary !== bible.storySummary && (
+                          <div>
+                            <span className="font-semibold text-secondary">上一章回顾：</span>
+                            <span className="text-secondary">{bible.lastChapterSummary}</span>
+                          </div>
+                        )}
+
+                      {bible.chapterPlans && bible.chapterPlans.length > 0 && (
+                        <div className="space-y-2 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                          <div className="font-semibold text-secondary">
+                            全书分章总控大纲（共 {bible.chapterPlans.length} 章）
+                          </div>
+                          <div className="space-y-2">
+                            {bible.chapterPlans.map((plan) => {
+                              const status =
+                                plan.chapter <= item.totalChapters
+                                  ? 'written'
+                                  : plan.chapter === nextNum
+                                    ? 'next'
+                                    : 'pending';
+                              return (
+                                <div
+                                  key={plan.chapter}
+                                  className="rounded-lg p-2.5 border space-y-1"
+                                  style={{
+                                    backgroundColor: 'var(--bg-surface)',
+                                    borderColor:
+                                      status === 'next'
+                                        ? 'var(--accent-primary)'
+                                        : 'var(--border-subtle)'
+                                  }}
+                                >
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="font-semibold text-primary">
+                                      第 {plan.chapter} 章 · {plan.title}
+                                    </div>
+                                    <span
+                                      className="text-[10px] font-semibold px-2 py-0.5 rounded-full"
+                                      style={
+                                        status === 'written'
+                                          ? {
+                                              backgroundColor: 'var(--accent-soft)',
+                                              color: 'var(--accent-primary)'
+                                            }
+                                          : status === 'next'
+                                            ? {
+                                                backgroundColor: 'var(--phrase-bg)',
+                                                color: 'var(--tone-warn)'
+                                              }
+                                            : {
+                                                backgroundColor: 'var(--bg-subtle)',
+                                                color: 'var(--text-muted)'
+                                              }
+                                      }
+                                    >
+                                      {status === 'written'
+                                        ? '已写'
+                                        : status === 'next'
+                                          ? '下一章'
+                                          : '待写'}
+                                    </span>
+                                  </div>
+                                  {plan.events.length > 0 && (
+                                    <ol className="m-0 pl-4 space-y-0.5 text-[11px] text-secondary leading-relaxed list-decimal">
+                                      {plan.events.map((ev, evIdx) => (
+                                        <li key={evIdx}>{ev}</li>
+                                      ))}
+                                    </ol>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {bible.vocabSyllabus && bible.vocabSyllabus.length > 0 && (
+                        <div className="space-y-2 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                          <div className="font-semibold text-secondary">
+                            全书目标词表 · 共 {bible.vocabSyllabus.length} 词
+                          </div>
+                          <div className="max-h-56 overflow-y-auto pr-1 grid sm:grid-cols-2 gap-1.5">
+                            {bible.vocabSyllabus.map((v, idx) => (
+                              <div
+                                key={`${v.word}-${idx}`}
+                                className="rounded-lg px-2.5 py-1.5 border flex items-start justify-between gap-2"
+                                style={{
+                                  backgroundColor: 'var(--bg-surface)',
+                                  borderColor: 'var(--border-subtle)'
+                                }}
+                              >
+                                <div className="min-w-0">
+                                  <span lang="en" className="font-semibold text-primary">
+                                    {v.word}
+                                  </span>
+                                  <span className="text-secondary"> · {v.meaning}</span>
+                                </div>
+                                <div className="flex flex-wrap items-center justify-end gap-1 shrink-0 text-[10px]">
+                                  <span
+                                    className="px-1.5 py-0.5 rounded font-medium"
+                                    style={{
+                                      backgroundColor: 'var(--accent-soft)',
+                                      color: 'var(--accent-primary)'
+                                    }}
+                                  >
+                                    Ch.{v.introduceChapter}引入
+                                  </span>
+                                  {v.recycleChapters.length > 0 && (
+                                    <span
+                                      className="px-1.5 py-0.5 rounded text-muted"
+                                      style={{ backgroundColor: 'var(--bg-subtle)' }}
+                                    >
+                                      Ch.{v.recycleChapters.join(',')}复现
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -862,9 +1194,46 @@ export function StudioPage() {
                     >
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <span className="font-semibold text-secondary">
-                          续写第 {item.totalChapters + 1} 章（点选建议剧情或自定义走向）：
+                          {isOutlineOnly
+                            ? '第 2 步 · 写第 1 章（自动带入总纲事件与本章目标词）'
+                            : `续写第 ${nextNum} 章（点选建议剧情或自定义走向）：`}
                         </span>
                       </div>
+
+                      {(nextChapterPlan || nextNewVocab.length > 0 || nextRecycleVocab.length > 0) && (
+                        <div
+                          className="rounded-lg px-3 py-2 border text-[11px] space-y-1"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-subtle)'
+                          }}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-primary">
+                              {nextChapterPlan
+                                ? `第 ${nextNum} 章计划：${nextChapterPlan.title}`
+                                : `第 ${nextNum} 章目标词排期`}
+                            </span>
+                            {(nextNewVocab.length > 0 || nextRecycleVocab.length > 0) && (
+                              <span
+                                className="px-2 py-0.5 rounded-full font-medium"
+                                style={{
+                                  backgroundColor: 'var(--accent-soft)',
+                                  color: 'var(--accent-primary)'
+                                }}
+                              >
+                                本章新词 {nextNewVocab.length} 个 · 复现词 {nextRecycleVocab.length} 个
+                              </span>
+                            )}
+                          </div>
+                          {nextChapterPlan && nextChapterPlan.events.length > 0 && (
+                            <p className="m-0 text-secondary leading-relaxed">
+                              {nextChapterPlan.events.join(' · ')}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
                       {bible.nextPlotHooks.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">
                           {bible.nextPlotHooks.map((hook, idx) => (
@@ -914,12 +1283,18 @@ export function StudioPage() {
                             {isContinuing ? (
                               <>
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                <span>正在续写第 {item.totalChapters + 1} 章...</span>
+                                <span>
+                                  {isOutlineOnly
+                                    ? '正在写第 1 章...'
+                                    : `正在续写第 ${nextNum} 章...`}
+                                </span>
                               </>
                             ) : (
                               <>
                                 <Wand2 className="w-3.5 h-3.5" />
-                                <span>AI 续写第 {item.totalChapters + 1} 章</span>
+                                <span>
+                                  {isOutlineOnly ? 'AI 写第 1 章' : `AI 续写第 ${nextNum} 章`}
+                                </span>
                               </>
                             )}
                           </button>
@@ -927,25 +1302,11 @@ export function StudioPage() {
                           <button
                             type="button"
                             disabled={isContinuing}
-                            onClick={() => {
-                              setFeedback(null);
-                              setWebAiTarget({
-                                type: 'studio',
-                                task: {
-                                  kind: 'novel_continue',
-                                  bookId: item.id,
-                                  params: {
-                                    directionHint: hint,
-                                    annotateChunks
-                                  }
-                                },
-                                onCompleted: handleWebStudioCompleted
-                              });
-                            }}
+                            onClick={() => openWebChapterWriter(item.id, hint)}
                             className="btn-secondary py-1.5 px-3 text-xs shrink-0"
                           >
                             <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                            <span>网页 AI 续写</span>
+                            <span>{isOutlineOnly ? '网页 AI 写第 1 章' : '网页 AI 续写'}</span>
                           </button>
                         </div>
                       </div>

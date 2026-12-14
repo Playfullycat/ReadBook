@@ -37,6 +37,7 @@ COPY --from=builder --chown=readbook:readbook /app/packages/shared/package.json 
 COPY --from=builder --chown=readbook:readbook /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder --chown=readbook:readbook /app/apps/server/package.json ./apps/server/package.json
 COPY --from=builder --chown=readbook:readbook /app/apps/server/dist ./apps/server/dist
+COPY --from=builder --chown=readbook:readbook /app/apps/server/assets ./apps/server/assets
 COPY --from=builder --chown=readbook:readbook /app/apps/web/dist ./apps/web/dist
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 

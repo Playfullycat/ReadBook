@@ -25,7 +25,7 @@ describe('Core Stage 1 APIs', () => {
       const data = await res.json();
       expect(data.status).toBe('ok');
       expect(data.database.ready).toBe(true);
-      expect(data.database.schemaVersion).toBe(1);
+      expect(data.database.schemaVersion).toBe(2);
     } finally {
       dbCtx.close();
     }
