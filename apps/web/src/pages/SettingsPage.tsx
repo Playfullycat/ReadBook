@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AI_PROVIDER_PRESETS,
+  AI_REASONING_EFFORT_OPTIONS,
   DEFAULT_READER_SETTINGS,
   DEFAULT_VOCAB_PROFILE,
+  type AiReasoningEffort,
   type AiTestResult,
   type CefrLevel,
   type ChunkDelimiterStyle,
@@ -12,11 +14,13 @@ import {
   type VocabProfile
 } from '@readbook/shared';
 import {
+  Brain,
   Cpu,
   KeyRound,
   CheckCircle2,
   AlertCircle,
   Loader2,
+  RefreshCw,
   SlidersHorizontal,
   GraduationCap,
   ShieldCheck,
@@ -27,6 +31,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useThemeStore } from '../store/theme';
+import { AiModelPicker } from '../components/AiModelPicker';
 import { TtsSettingsSection } from '../components/TtsSettingsSection';
 import { SettingsInstallCard } from '../components/InstallAppControl';
 
@@ -89,6 +94,13 @@ export function SettingsPage() {
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [fastModel, setFastModel] = useState('deepseek-chat');
   const [strongModel, setStrongModel] = useState('deepseek-chat');
+  const [fastReasoningEffort, setFastReasoningEffort] = useState<AiReasoningEffort>('auto');
+  const [strongReasoningEffort, setStrongReasoningEffort] = useState<AiReasoningEffort>('auto');
+  const [remoteModels, setRemoteModels] = useState<string[]>([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [modelsFetchNote, setModelsFetchNote] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
   const [timeoutMs, setTimeoutMs] = useState(90000);
   const [concurrency, setConcurrency] = useState(3);
   const [aiSaveMsg, setAiSaveMsg] = useState<string | null>(null);
@@ -123,6 +135,8 @@ export function SettingsPage() {
       setBaseUrl(s.ai.baseUrl);
       setFastModel(s.ai.fastModel);
       setStrongModel(s.ai.strongModel);
+      setFastReasoningEffort(s.ai.fastReasoningEffort ?? 'auto');
+      setStrongReasoningEffort(s.ai.strongReasoningEffort ?? 'auto');
       setTimeoutMs(s.ai.timeoutMs);
       setConcurrency(s.ai.concurrency);
     }
@@ -203,6 +217,8 @@ export function SettingsPage() {
       apiKey: apiKeyInput.trim() || undefined,
       fastModel,
       strongModel,
+      fastReasoningEffort,
+      strongReasoningEffort,
       timeoutMs,
       concurrency
     });
@@ -214,9 +230,44 @@ export function SettingsPage() {
       clearApiKey: true,
       fastModel,
       strongModel,
+      fastReasoningEffort,
+      strongReasoningEffort,
       timeoutMs,
       concurrency
     });
+  };
+
+  const handleFetchModels = async () => {
+    setFetchingModels(true);
+    setModelsFetchNote(null);
+    try {
+      const result = await api.fetchAiModels({
+        baseUrl: baseUrl.trim() || undefined,
+        apiKey: apiKeyInput.trim() || undefined
+      });
+      if (result.ok) {
+        setRemoteModels(result.models);
+        setModelsFetchNote({
+          ok: true,
+          text:
+            result.models.length > 0
+              ? `已从接口拉取 ${result.models.length} 个可用模型（${result.latencyMs}ms），点击模型输入框即可选择`
+              : `接口返回了 0 个模型（${result.latencyMs}ms），可继续使用内置推荐列表或手填模型 ID`
+        });
+      } else {
+        setModelsFetchNote({
+          ok: false,
+          text: result.error || '拉取模型列表失败'
+        });
+      }
+    } catch (err) {
+      setModelsFetchNote({
+        ok: false,
+        text: err instanceof Error ? err.message : '拉取模型列表异常'
+      });
+    } finally {
+      setFetchingModels(false);
+    }
   };
 
   const handleTestAi = async (target: 'fast' | 'strong') => {
@@ -227,6 +278,7 @@ export function SettingsPage() {
         baseUrl,
         apiKey: apiKeyInput.trim() || undefined,
         model: target === 'fast' ? fastModel : strongModel,
+        reasoningEffort: target === 'fast' ? fastReasoningEffort : strongReasoningEffort,
         target
       });
       setTestResult(result);
@@ -309,6 +361,8 @@ export function SettingsPage() {
                     setBaseUrl(preset.baseUrl);
                     setFastModel(preset.fastModel);
                     setStrongModel(preset.strongModel);
+                    setRemoteModels([]);
+                    setModelsFetchNote(null);
                   }}
                   className="text-left rounded-xl p-3 border transition-colors duration-150 cursor-pointer"
                   style={{
@@ -376,48 +430,148 @@ export function SettingsPage() {
             </div>
           </div>
 
-          <div className="grid md:grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <label htmlFor="ai-fast-model" className="block text-xs font-medium text-secondary">
-                快速 / 经济模型（批量预处理、意群切分与日常词组识别）
-              </label>
-              <input
-                id="ai-fast-model"
-                type="text"
-                required
-                value={fastModel}
-                onChange={(e) => setFastModel(e.target.value)}
-                placeholder="deepseek-chat / gpt-4o-mini"
-                className="input-editorial"
-              />
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-secondary">
+                双模型与思考强度（支持内置列表选择、接口拉取或自由输入自定义 ID）
+              </span>
+              <button
+                type="button"
+                disabled={fetchingModels || !baseUrl.trim()}
+                onClick={handleFetchModels}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer hover:bg-[var(--bg-canvas)] disabled:opacity-50"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)'
+                }}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${fetchingModels ? 'animate-spin' : ''}`} />
+                <span>{fetchingModels ? '拉取中...' : '从接口拉取模型列表'}</span>
+              </button>
             </div>
 
-            <div className="space-y-1.5">
-              <label htmlFor="ai-strong-model" className="block text-xs font-medium text-secondary">
-                深度 / 创作模型（长难句语法精讲、AI 分级文章与连载小说）
-              </label>
-              <input
-                id="ai-strong-model"
-                type="text"
-                required
-                value={strongModel}
-                onChange={(e) => setStrongModel(e.target.value)}
-                placeholder="deepseek-chat / gpt-4o"
-                className="input-editorial"
-              />
+            {modelsFetchNote && (
+              <div
+                className={`text-xs rounded-lg px-3 py-2 border ${
+                  modelsFetchNote.ok
+                    ? 'border-teal-600/25 bg-teal-600/8 text-teal-800 dark:text-teal-300'
+                    : 'border-red-500/25 bg-red-500/8 text-red-700 dark:text-red-300'
+                }`}
+              >
+                {modelsFetchNote.text}
+              </div>
+            )}
+
+            <div className="grid md:grid-cols-2 gap-4">
+              <div
+                className="rounded-xl p-3.5 border space-y-3"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-canvas)'
+                }}
+              >
+                <div className="space-y-1.5">
+                  <label htmlFor="ai-fast-model" className="block text-xs font-semibold text-secondary">
+                    快速 / 经济模型（批量预处理、意群切分与日常词组识别）
+                  </label>
+                  <AiModelPicker
+                    id="ai-fast-model"
+                    tier="fast"
+                    value={fastModel}
+                    onChange={setFastModel}
+                    baseUrl={baseUrl}
+                    remoteModels={remoteModels}
+                    placeholder="gpt-6.1-terra / deepseek-chat"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label
+                    htmlFor="ai-fast-reasoning"
+                    className="flex items-center gap-1.5 text-xs font-medium text-secondary"
+                  >
+                    <Brain className="w-3.5 h-3.5 text-muted" />
+                    <span>思考强度 (reasoning_effort)</span>
+                  </label>
+                  <select
+                    id="ai-fast-reasoning"
+                    value={fastReasoningEffort}
+                    onChange={(e) => setFastReasoningEffort(e.target.value as AiReasoningEffort)}
+                    className="input-editorial text-xs"
+                  >
+                    {AI_REASONING_EFFORT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="text-[11px] text-muted">
+                    {AI_REASONING_EFFORT_OPTIONS.find((o) => o.value === fastReasoningEffort)?.hint}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                className="rounded-xl p-3.5 border space-y-3"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-canvas)'
+                }}
+              >
+                <div className="space-y-1.5">
+                  <label htmlFor="ai-strong-model" className="block text-xs font-semibold text-secondary">
+                    深度 / 创作模型（长难句语法精讲、AI 分级文章与连载小说）
+                  </label>
+                  <AiModelPicker
+                    id="ai-strong-model"
+                    tier="strong"
+                    value={strongModel}
+                    onChange={setStrongModel}
+                    baseUrl={baseUrl}
+                    remoteModels={remoteModels}
+                    placeholder="gpt-6.3-astra / gemini-4-neon"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label
+                    htmlFor="ai-strong-reasoning"
+                    className="flex items-center gap-1.5 text-xs font-medium text-secondary"
+                  >
+                    <Brain className="w-3.5 h-3.5 text-muted" />
+                    <span>思考强度 (reasoning_effort)</span>
+                  </label>
+                  <select
+                    id="ai-strong-reasoning"
+                    value={strongReasoningEffort}
+                    onChange={(e) => setStrongReasoningEffort(e.target.value as AiReasoningEffort)}
+                    className="input-editorial text-xs"
+                  >
+                    {AI_REASONING_EFFORT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="text-[11px] text-muted">
+                    {AI_REASONING_EFFORT_OPTIONS.find((o) => o.value === strongReasoningEffort)?.hint}
+                  </div>
+                </div>
+              </div>
             </div>
+            <p className="text-[11px] text-muted">
+              设为「默认（跟随模型）」时不传 reasoning_effort；若当前模型不支持所选档位会自动兼容降级并缓存，不影响正常请求。
+            </p>
           </div>
 
           <div className="grid sm:grid-cols-2 gap-4">
             <div className="space-y-1.5">
               <label htmlFor="ai-timeout" className="block text-xs font-medium text-secondary">
-                单次请求超时：{Math.round(timeoutMs / 1000)} 秒（推理/中转模型建议 60~90 秒）
+                单次请求空闲超时：{Math.round(timeoutMs / 1000)} 秒（流式创作持续输出时自动续期）
               </label>
               <input
                 id="ai-timeout"
                 type="range"
                 min={15000}
-                max={180000}
+                max={300000}
                 step={5000}
                 value={timeoutMs}
                 onChange={(e) => setTimeoutMs(Number(e.target.value))}

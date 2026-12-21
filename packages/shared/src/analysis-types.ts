@@ -49,6 +49,30 @@ export interface SentenceAnalysisResponse {
   latencyMs: number;
 }
 
+export interface WordRootSibling {
+  word: string;
+  phonetic?: string;
+  meaning: string;
+}
+
+export interface WordRootMorpheme {
+  part: string;
+  kind: 'prefix' | 'root' | 'suffix';
+  origin: string;
+  meaning: string;
+  siblings?: WordRootSibling[];
+}
+
+export interface WordRootsInfo {
+  word: string;
+  lemma: string;
+  origins?: string[];
+  etymology?: string;
+  morphemes: WordRootMorpheme[];
+  siblings?: WordRootSibling[];
+  source: 'offline_roots' | 'ai_roots';
+}
+
 export interface ChapterGlossaryEntry {
   word: string;
   lemma: string;
@@ -71,6 +95,8 @@ export interface PhraseLookupResponse {
   note?: string;
   wordMeaning?: string;
   dictionaryMeaning?: string;
+  wordRoots?: WordRootsInfo | null;
+  canAnalyzeRootsWithAi?: boolean;
   canEnhanceWithAi?: boolean;
   chunk?: SentenceChunk | null;
   phrase?: SentencePhrase | null;
@@ -80,6 +106,7 @@ export interface PhraseLookupResponse {
     | 'preprocessed'
     | 'chapter_glossary'
     | 'phrase_cache'
+    | 'phrase_lexicon'
     | 'offline_dict'
     | 'ai_live'
     | 'local_fallback';

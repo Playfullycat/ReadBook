@@ -63,7 +63,9 @@ describe('Security Hardening: Secret Exfiltration, SSRF, CORS, Auth Resilience &
         customApiKeyHeader: 'Authorization',
         customHeaders: '',
         customBodyTemplate: '{"text":"{{text}}"}',
-        fallbackToBrowser: true
+        fallbackToBrowser: true,
+        autoPrefetchChapter: false,
+        autoPrefetchAfterAiWrite: false
       });
 
       services.backupService.updateConfig({

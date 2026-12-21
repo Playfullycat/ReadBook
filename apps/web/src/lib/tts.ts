@@ -86,7 +86,9 @@ export function ttsSettingsToUpdatePayload(s: TtsSettingsPublic): TtsSettingsUpd
     customApiKeyHeader: s.customApiKeyHeader,
     customHeaders: s.customHeaders,
     customBodyTemplate: s.customBodyTemplate,
-    fallbackToBrowser: s.fallbackToBrowser
+    fallbackToBrowser: s.fallbackToBrowser,
+    autoPrefetchChapter: s.autoPrefetchChapter,
+    autoPrefetchAfterAiWrite: Boolean(s.autoPrefetchAfterAiWrite)
   };
 }
 
@@ -244,6 +246,27 @@ function splitForBrowser(text: string, maxLen = 180): string[] {
 
 const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
 
+function clampSpeed(v: number | undefined): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 1.0;
+  return Math.min(2.0, Math.max(0.5, v));
+}
+
+function applyAudioRate(audio: HTMLAudioElement, rate: number): void {
+  const clamped = clampSpeed(rate);
+  audio.defaultPlaybackRate = clamped;
+  audio.playbackRate = clamped;
+  const pitched = audio as HTMLAudioElement & {
+    preservesPitch?: boolean;
+    webkitPreservesPitch?: boolean;
+  };
+  if ('preservesPitch' in pitched) {
+    pitched.preservesPitch = true;
+  }
+  if ('webkitPreservesPitch' in pitched) {
+    pitched.webkitPreservesPitch = true;
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /*                                 Controller                                 */
 /* -------------------------------------------------------------------------- */
@@ -266,6 +289,7 @@ class TtsController {
   private queueSettings: TtsSettingsPublic | null = null;
   private queueForceBrowser = false;
   private singlePaused = false;
+  private playbackRate = 1.0;
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -361,10 +385,9 @@ class TtsController {
     return JSON.stringify([
       s.provider,
       s.provider === 'fish_audio' ? s.fishModel : s.model,
-      s.provider === 'fish_audio' ? '' : s.baseUrl,
+      s.provider === 'fish_audio' ? s.fishLatency : s.baseUrl,
       this.remoteVoice(s, o.voice),
       o.accent ?? s.accent,
-      Number((o.speed ?? s.speed).toFixed(2)),
       s.responseFormat,
       s.instructions,
       s.customMethod,
@@ -391,8 +414,7 @@ class TtsController {
           {
             text,
             voice: this.remoteVoice(s, o.voice),
-            accent: o.accent ?? s.accent,
-            speed: o.speed ?? s.speed
+            accent: o.accent ?? s.accent
           },
           controller.signal
         )
@@ -420,7 +442,7 @@ class TtsController {
     return entry.promise;
   }
 
-  private playUrl(url: string, seq: number): Promise<PlayResult> {
+  private playUrl(url: string, seq: number, speed = 1.0): Promise<PlayResult> {
     return new Promise((resolve) => {
       if (this.seq !== seq) {
         resolve('cancelled');
@@ -428,6 +450,8 @@ class TtsController {
       }
       const audio = new Audio(url);
       audio.preload = 'auto';
+      this.playbackRate = clampSpeed(speed);
+      applyAudioRate(audio, this.playbackRate);
       this.currentAudio = audio;
       let settled = false;
       const finish = (r: PlayResult) => {
@@ -562,7 +586,8 @@ class TtsController {
 
     if (this.seq !== seq) return 'cancelled';
     this.setState({ status: 'playing', providerUsed: 'remote' });
-    const r = await this.playUrl(url, seq);
+    const liveRate = o.speed !== undefined ? clampSpeed(o.speed) : this.playbackRate;
+    const r = await this.playUrl(url, seq, liveRate);
     if (r === 'error' && s.fallbackToBrowser && this.seq === seq) {
       this.setState({ providerUsed: 'browser' });
       return this.speakBrowser(text, s, o, seq);
@@ -584,6 +609,7 @@ class TtsController {
 
     this.stop();
     const seq = this.seq;
+    this.playbackRate = clampSpeed(options.speedOverride ?? s.speed ?? 1.0);
     this.setState({ activeId: id, activeText: text, error: null, notice: null, queue: null });
 
     const r = await this.playItem(
@@ -596,8 +622,6 @@ class TtsController {
     if (r === 'blocked') this.flashMessage({ error: BLOCKED_MSG });
     this.setState({ status: 'idle', activeId: null, activeText: null, providerUsed: null });
   }
-
-  /* --------------------------- Continuous reading -------------------------- */
 
   playQueue(
     items: TtsQueueItem[],
@@ -613,14 +637,18 @@ class TtsController {
     this.queueIndex = Math.min(Math.max(0, options.startIndex ?? 0), cleaned.length - 1);
     this.queueLabel = options.label ?? '连续朗读';
     this.queueSettings = settings;
+    this.playbackRate = clampSpeed(settings.speed ?? 1.0);
     this.queueForceBrowser = false;
     void this.runQueue();
   }
 
-  /** Apply new speed / voice to the remaining sentences of the active queue */
   updateQueueSettings(settings: TtsSettingsPublic): void {
+    this.playbackRate = clampSpeed(settings.speed);
     if (this.queueItems.length > 0) {
       this.queueSettings = settings;
+    }
+    if (this.currentAudio) {
+      applyAudioRate(this.currentAudio, this.playbackRate);
     }
   }
 
@@ -719,17 +747,21 @@ class TtsController {
     this.jumpTo(Math.max(0, this.queueIndex - 1));
   }
 
-  /* ------------------------------- Previews ------------------------------- */
-
-  async playBase64Audio(base64: string, contentType = 'audio/mpeg', id = '__tts_preview__'): Promise<void> {
+  async playBase64Audio(
+    base64: string,
+    contentType = 'audio/mpeg',
+    id = '__tts_preview__',
+    speed = 1.0
+  ): Promise<void> {
     this.stop();
     const seq = this.seq;
     const binary = atob(base64);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
     const url = URL.createObjectURL(new Blob([bytes], { type: contentType }));
+    this.playbackRate = clampSpeed(speed);
     this.setState({ status: 'playing', activeId: id, activeText: '试听', providerUsed: 'remote' });
-    const r = await this.playUrl(url, seq);
+    const r = await this.playUrl(url, seq, this.playbackRate);
     URL.revokeObjectURL(url);
     if (this.seq !== seq) return;
     if (r === 'blocked') this.flashMessage({ error: BLOCKED_MSG });

@@ -417,7 +417,7 @@ const RAW_LOCAL_PHRASES: Array<{
 ];
 
 function normalizeToken(token: string): string {
-  return token.toLowerCase().replace(/^['"“‘(\[]+|['"”’)\],.;:!?]+$/g, '');
+  return token.toLowerCase().replace(/[’‘`]/g, "'").replace(/^['"“‘(\[]+|['"”’)\],.;:!?]+$/g, '');
 }
 
 const COMPILED_LOCAL_PHRASES: LocalPhraseEntry[] = RAW_LOCAL_PHRASES.map((entry) => {
@@ -436,10 +436,6 @@ const COMPILED_LOCAL_PHRASES: LocalPhraseEntry[] = RAW_LOCAL_PHRASES.map((entry)
   return maxB - maxA;
 });
 
-/**
- * Matches curated high-frequency English phrases & collocations against tokenized sentence.
- * Prefers longest non-overlapping spans (e.g. "at the end of the day" before shorter sub-spans).
- */
 export function detectLocalPhrasesInTokens(tokens: string[]): SentencePhrase[] {
   const norm = tokens.map(normalizeToken);
   const occupied = new Array<boolean>(tokens.length).fill(false);

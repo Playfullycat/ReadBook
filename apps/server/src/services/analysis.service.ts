@@ -16,10 +16,20 @@ import {
   type SentenceGrammar,
   type SentencePhrase,
   type SentenceRecord,
-  type WebAiPromptPacket
+  type WebAiPromptPacket,
+  type WordRootsInfo
 } from '@readbook/shared';
 import type { DatabaseContext } from '../db/index.js';
-import type { SettingsService, AiRuntimeConfig } from './settings.service.js';
+import {
+  loadCumulativeChapterGlossary,
+  mergeGlossaryEntries
+} from '../db/chapter-glossary.js';
+import { isAiReady, type SettingsService } from './settings.service.js';
+import {
+  PhraseLexiconService,
+  type PhraseLexiconSource
+} from './phrase-lexicon.service.js';
+import { WordRootsService } from './word-roots.service.js';
 import {
   alignPhrasesToTokens,
   analyzeSentencesBatchWithAi,
@@ -31,6 +41,7 @@ import {
   parseBatchAnalysisResponse,
   type ActivePreprocessMode,
   type AnalyzedSentencePayload,
+  type PhraseSupplementMatcher,
   type SentenceToAnalyze
 } from '../lib/chunk-analyzer.js';
 import { enhanceCritiqueWithAi, evaluateChunkSplits } from '../lib/chunk-critique.js';
@@ -84,22 +95,51 @@ function mapSentenceRow(row: SentenceDbRow): SentenceRecord {
   };
 }
 
-function isKeylessLocalEndpoint(baseUrl: string): boolean {
-  return /localhost|127\.0\.0\.1|ollama|host\.docker\.internal/i.test(baseUrl);
-}
-
-export function isAiReady(ai: AiRuntimeConfig): boolean {
-  if (!ai.baseUrl.trim()) return false;
-  if (ai.apiKey.trim().length > 0) return true;
-  return isKeylessLocalEndpoint(ai.baseUrl);
-}
+export { isAiReady };
 
 export class AnalysisService {
+  private readonly phraseLexiconService: PhraseLexiconService;
+  private readonly wordRootsService: WordRootsService;
+
   constructor(
     private readonly dbCtx: DatabaseContext,
     private readonly settingsService: SettingsService,
-    private readonly fetchImpl?: typeof fetch
-  ) {}
+    private readonly fetchImpl?: typeof fetch,
+    phraseLexiconService?: PhraseLexiconService,
+    wordRootsService?: WordRootsService
+  ) {
+    this.phraseLexiconService = phraseLexiconService ?? new PhraseLexiconService(dbCtx);
+    this.wordRootsService =
+      wordRootsService ?? new WordRootsService(dbCtx, settingsService, fetchImpl);
+  }
+
+  private resolveWordRootsForLookup(
+    lemma: string,
+    fallbackText: string,
+    aiReady: boolean
+  ): { wordRoots: WordRootsInfo | null; canAnalyzeRootsWithAi: boolean } {
+    const primary = lemma?.trim() || fallbackText;
+    let wordRoots = this.wordRootsService.lookupCachedOrOffline(primary);
+    if (!wordRoots && fallbackText && primary !== fallbackText) {
+      wordRoots = this.wordRootsService.lookupCachedOrOffline(fallbackText);
+    }
+    return {
+      wordRoots,
+      canAnalyzeRootsWithAi: !wordRoots && aiReady
+    };
+  }
+
+  async analyzeWordRoots(word: string, sentenceContext?: string): Promise<WordRootsInfo> {
+    return this.wordRootsService.analyzeWithAi(word, sentenceContext);
+  }
+
+  getPhraseLexiconService(): PhraseLexiconService {
+    return this.phraseLexiconService;
+  }
+
+  getPhraseSupplementMatcher(): PhraseSupplementMatcher {
+    return (tokens) => this.phraseLexiconService.detectLexiconPhrasesInTokens(tokens);
+  }
 
   getSentenceRecord(sentenceId: string): SentenceRecord | null {
     const row = this.dbCtx.db
@@ -112,7 +152,8 @@ export class AnalysisService {
     sentenceId: string,
     payload: AnalyzedSentencePayload,
     mode: ActivePreprocessMode,
-    force = false
+    force = false,
+    harvestSource: PhraseLexiconSource | null = 'ai'
   ): SentenceRecord | null {
     const existing = this.getSentenceRecord(sentenceId);
     if (!existing) return null;
@@ -159,6 +200,11 @@ export class AnalysisService {
         nextLevel,
         sentenceId
       );
+
+    const phrasesToHarvest = payload.aiPhrases ?? [];
+    if (harvestSource && phrasesToHarvest.length > 0) {
+      this.phraseLexiconService.harvestPhrases(phrasesToHarvest, harvestSource);
+    }
 
     return this.getSentenceRecord(sentenceId);
   }
@@ -264,14 +310,19 @@ export class AnalysisService {
     }
 
     const model = mode === 'deep' ? ai.strongModel : ai.fastModel;
+    const reasoningEffort = mode === 'deep' ? ai.strongReasoningEffort : ai.fastReasoningEffort;
+    const skipKnownPhrases = this.phraseLexiconService.findKnownPhrasesForSentences([sentence]);
     const batchMap = await analyzeSentencesBatchWithAi({
       sentences: [{ id: sentence.id, text: sentence.text, tokens: sentence.tokens }],
       mode,
       baseUrl: ai.baseUrl,
       apiKey: ai.apiKey,
       model,
+      reasoningEffort,
       timeoutMs: ai.timeoutMs,
-      fetchImpl: this.fetchImpl
+      fetchImpl: this.fetchImpl,
+      skipKnownPhrases,
+      extraSupplementMatcher: this.getPhraseSupplementMatcher()
     });
 
     const analyzed = batchMap.get(sentence.id);
@@ -279,7 +330,7 @@ export class AnalysisService {
       throw new Error('AI 未返回该句的分析结果，请稍后重试');
     }
 
-    const updated = this.saveSentenceAnalysis(sentence.id, analyzed, mode)!;
+    const updated = this.saveSentenceAnalysis(sentence.id, analyzed, mode, force)!;
     this.recomputeChapterAndBookStatus(sentence.chapterId);
 
     return {
@@ -325,26 +376,22 @@ export class AnalysisService {
     return Array.isArray(parsed) ? parsed : [];
   }
 
+  getEffectiveChapterGlossary(chapterId: string): ChapterGlossaryEntry[] {
+    const current = this.dbCtx.db
+      .prepare('SELECT book_id, chapter_index FROM chapters WHERE id = ?')
+      .get(chapterId) as { book_id: string; chapter_index: number } | undefined;
+    if (!current) return [];
+
+    return loadCumulativeChapterGlossary(
+      this.dbCtx.db,
+      current.book_id,
+      Number(current.chapter_index)
+    );
+  }
+
   private mergeChapterGlossary(chapterId: string, incoming: ChapterGlossaryEntry[]): number {
     if (incoming.length === 0) return 0;
-    const existing = this.getChapterGlossary(chapterId);
-    const merged = new Map<string, ChapterGlossaryEntry>();
-
-    for (const entry of existing) {
-      const key = normalizeLookupToken(entry.word) || entry.word.toLowerCase();
-      if (key) merged.set(key, entry);
-    }
-    for (const entry of incoming) {
-      const key = normalizeLookupToken(entry.word) || entry.word.toLowerCase();
-      if (!key) continue;
-      const prev = merged.get(key);
-      merged.set(key, {
-        ...entry,
-        phonetic: entry.phonetic || prev?.phonetic
-      });
-    }
-
-    const list = Array.from(merged.values());
+    const list = mergeGlossaryEntries([this.getChapterGlossary(chapterId), incoming]);
     this.dbCtx.db
       .prepare(`UPDATE chapters SET glossary_json = ?, updated_at = datetime('now') WHERE id = ?`)
       .run(JSON.stringify(list), chapterId);
@@ -460,8 +507,13 @@ export class AnalysisService {
         const phonetic =
           cached.phonetic ||
           (isSingleToken ? lookupOfflineWord(cached.lemma || targetText)?.phonetic : undefined);
+        const rootFields =
+          cached.matchedType === 'word'
+            ? this.resolveWordRootsForLookup(cached.lemma || targetText, targetText, aiReady)
+            : {};
         return {
           ...cached,
+          ...rootFields,
           phonetic: phonetic || undefined,
           sentenceId: sentence.id,
           canEnhanceWithAi: false,
@@ -475,6 +527,31 @@ export class AnalysisService {
     }
 
     if (!hasCustomSpan && !input.preferWordOnly && !forceAi) {
+      const lexiconPhrases = this.phraseLexiconService.detectLexiconPhrasesInTokens(tokens);
+      const lexiconHit = lexiconPhrases.find(
+        (p) => input.tokenIndex >= p.start && input.tokenIndex <= p.end
+      );
+      if (lexiconHit) {
+        return {
+          sentenceId: sentence.id,
+          matchedType: 'phrase',
+          start: lexiconHit.start,
+          end: lexiconHit.end,
+          text: lexiconHit.text,
+          lemma: lexiconHit.lemma,
+          category: lexiconHit.type,
+          meaning: lexiconHit.meaning,
+          note: lexiconHit.note,
+          canEnhanceWithAi: aiReady,
+          chunk: findChunk(input.tokenIndex),
+          phrase: lexiconHit,
+          sentenceTranslation: sentence.translation,
+          sentenceGrammar: sentence.grammar,
+          source: 'phrase_lexicon',
+          latencyMs: Date.now() - startedAt
+        };
+      }
+
       const localPhrases = detectLocalPhrasesInTokens(tokens);
       const localHit = localPhrases.find(
         (p) => input.tokenIndex >= p.start && input.tokenIndex <= p.end
@@ -503,25 +580,28 @@ export class AnalysisService {
 
     if (isSingleToken && !forceAi) {
       const glossaryHit = this.findGlossaryMatch(
-        this.getChapterGlossary(sentence.chapterId),
+        this.getEffectiveChapterGlossary(sentence.chapterId),
         targetText
       );
       if (glossaryHit) {
         const offline =
           lookupOfflineWord(glossaryHit.lemma || targetText) ?? lookupOfflineWord(targetText);
+        const lemma = glossaryHit.lemma || glossaryHit.word;
+        const rootFields = this.resolveWordRootsForLookup(lemma, targetText, aiReady);
         return {
           sentenceId: sentence.id,
           matchedType: 'word',
           start: spanStart,
           end: spanEnd,
           text: targetText,
-          lemma: glossaryHit.lemma || glossaryHit.word,
+          lemma,
           phonetic: glossaryHit.phonetic || offline?.phonetic || undefined,
           category: glossaryHit.pos || '语境词表',
           meaning: glossaryHit.meaning,
           note: glossaryHit.note,
           dictionaryMeaning:
             offline && offline.meaning !== glossaryHit.meaning ? offline.meaning : undefined,
+          ...rootFields,
           canEnhanceWithAi: aiReady,
           chunk: findChunk(spanStart),
           phrase: null,
@@ -534,6 +614,7 @@ export class AnalysisService {
 
       const offlineHit = lookupOfflineWord(targetText);
       if (offlineHit) {
+        const rootFields = this.resolveWordRootsForLookup(offlineHit.lemma, targetText, aiReady);
         return {
           sentenceId: sentence.id,
           matchedType: 'word',
@@ -544,6 +625,7 @@ export class AnalysisService {
           phonetic: offlineHit.phonetic || undefined,
           category: offlineHit.pos,
           meaning: offlineHit.meaning,
+          ...rootFields,
           canEnhanceWithAi: aiReady,
           chunk: findChunk(spanStart),
           phrase: null,
@@ -570,6 +652,7 @@ export class AnalysisService {
       baseUrl: ai.baseUrl,
       apiKey: ai.apiKey,
       model: ai.fastModel,
+      reasoningEffort: ai.fastReasoningEffort,
       timeoutMs: ai.timeoutMs,
       fetchImpl: this.fetchImpl
     });
@@ -608,6 +691,7 @@ export class AnalysisService {
             .prepare(`UPDATE sentences SET phrases_json = ?, updated_at = datetime('now') WHERE id = ?`)
             .run(JSON.stringify(merged), sentence.id);
         }
+        this.phraseLexiconService.harvestPhrases([matchedPhrase], 'ai');
       }
     }
 
@@ -616,9 +700,19 @@ export class AnalysisService {
         ? lookupOfflineWord(aiRes.lemma || targetText)?.phonetic || undefined
         : undefined;
 
+    const matchedType = matchedPhrase
+      ? 'phrase'
+      : hasCustomSpan && spanEnd > spanStart
+        ? 'phrase'
+        : 'word';
+    const rootFields =
+      matchedType === 'word'
+        ? this.resolveWordRootsForLookup(aiRes.lemma || targetText, targetText, aiReady)
+        : {};
+
     const response: PhraseLookupResponse = {
       sentenceId: sentence.id,
-      matchedType: matchedPhrase ? 'phrase' : hasCustomSpan && spanEnd > spanStart ? 'phrase' : 'word',
+      matchedType,
       start: matchedStart,
       end: matchedEnd,
       text: matchedPhrase ? matchedPhrase.text : aiRes.text,
@@ -628,6 +722,7 @@ export class AnalysisService {
       meaning: aiRes.meaning,
       note: aiRes.note,
       wordMeaning: aiRes.wordMeaning,
+      ...rootFields,
       canEnhanceWithAi: false,
       chunk: findChunk(matchedStart),
       phrase: matchedPhrase,
@@ -746,6 +841,7 @@ export class AnalysisService {
           baseUrl: ai.baseUrl,
           apiKey: ai.apiKey,
           model: ai.fastModel,
+          reasoningEffort: ai.fastReasoningEffort,
           timeoutMs: ai.timeoutMs,
           fetchImpl: this.fetchImpl
         });
@@ -854,14 +950,17 @@ export class AnalysisService {
       slices.push(targetSentences.slice(i, i + packetSize));
     }
 
-    const packets: WebAiPromptPacket[] = slices.map((slice, packetIndex) => ({
-      packetIndex,
-      packetCount: slices.length,
-      sentenceIds: slice.map((s) => s.id),
-      sentenceOrdinals: slice.map((s) => s.ordinal),
-      sentenceCount: slice.length,
-      prompt: buildWebAiBatchPrompt(slice, input.mode)
-    }));
+    const packets: WebAiPromptPacket[] = slices.map((slice, packetIndex) => {
+      const skipKnownPhrases = this.phraseLexiconService.findKnownPhrasesForSentences(slice);
+      return {
+        packetIndex,
+        packetCount: slices.length,
+        sentenceIds: slice.map((s) => s.id),
+        sentenceOrdinals: slice.map((s) => s.ordinal),
+        sentenceCount: slice.length,
+        prompt: buildWebAiBatchPrompt(slice, input.mode, skipKnownPhrases)
+      };
+    });
 
     return {
       bookId: book.id,
@@ -904,13 +1003,16 @@ export class AnalysisService {
       }
     }
 
+    const extraSupplementMatcher = this.getPhraseSupplementMatcher();
     let { matched } = parseBatchAnalysisResponse(input.rawResponse, targetSentences, {
-      allowIndexFallback: true
+      allowIndexFallback: true,
+      extraSupplementMatcher
     });
 
     if (matched.size === 0 && targetSentences.length < sentences.length) {
       matched = parseBatchAnalysisResponse(input.rawResponse, sentences, {
-        allowIndexFallback: false
+        allowIndexFallback: false,
+        extraSupplementMatcher
       }).matched;
     }
 
@@ -928,7 +1030,7 @@ export class AnalysisService {
     db.exec('BEGIN');
     try {
       for (const [sentenceId, payload] of matched.entries()) {
-        const saved = this.saveSentenceAnalysis(sentenceId, payload, input.mode, force);
+        const saved = this.saveSentenceAnalysis(sentenceId, payload, input.mode, force, 'web_ai');
         if (saved) {
           importedCount += 1;
         }

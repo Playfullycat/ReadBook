@@ -565,6 +565,7 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
       );
       window.setTimeout(() => setSaveMsg(null), 3500);
       queryClient.invalidateQueries({ queryKey: ['fish-voices'] });
+      queryClient.invalidateQueries({ queryKey: ['tts-chapter-status'] });
     },
     onError: (err) => {
       setSaveMsg(null);
@@ -577,6 +578,7 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
     onSuccess: () => {
       ttsPlayer.clearClientCache();
       queryClient.invalidateQueries({ queryKey: ['tts-cache'] });
+      queryClient.invalidateQueries({ queryKey: ['tts-chapter-status'] });
     }
   });
 
@@ -628,7 +630,7 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
       if (res.ok && res.audioBase64) {
         const ct = res.contentType || 'audio/mpeg';
         setLastAudioSrc(`data:${ct};base64,${res.audioBase64}`);
-        await ttsPlayer.playBase64Audio(res.audioBase64, ct, previewId);
+        await ttsPlayer.playBase64Audio(res.audioBase64, ct, previewId, draft.speed);
       } else {
         ttsPlayer.clearPreviewLoading(previewId);
       }
@@ -1449,6 +1451,57 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
             )}
           </div>
         )}
+      </div>
+
+      <div
+        className="rounded-xl border divide-y overflow-hidden"
+        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+      >
+        <label
+          className="flex items-start gap-2.5 p-3.5 cursor-pointer transition-colors"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <input
+            type="checkbox"
+            checked={Boolean(draft.autoPrefetchAfterAiWrite)}
+            onChange={(e) => update({ autoPrefetchAfterAiWrite: e.target.checked })}
+            className="accent-teal-700 w-4 h-4 mt-0.5 shrink-0 cursor-pointer"
+          />
+          <div className="space-y-0.5 min-w-0">
+            <div className="text-xs font-semibold text-primary flex items-center gap-2 flex-wrap">
+              <span>AI 写完章节后自动预合成整章 TTS</span>
+              {draft.provider === 'browser' && (
+                <span className="text-[10px] font-medium text-muted">仅在线引擎生效</span>
+              )}
+            </div>
+            <p className="text-[11px] text-secondary leading-relaxed m-0">
+              在 AI 工坊生成文章、创作小说或续写新章入库后，立即按 1.0x 在后台合成整章语音，打开即可秒播；也可在创作页按单次勾选覆写。
+            </p>
+          </div>
+        </label>
+
+        <label
+          className="flex items-start gap-2.5 p-3.5 cursor-pointer transition-colors"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <input
+            type="checkbox"
+            checked={Boolean(draft.autoPrefetchChapter)}
+            onChange={(e) => update({ autoPrefetchChapter: e.target.checked })}
+            className="accent-teal-700 w-4 h-4 mt-0.5 shrink-0 cursor-pointer"
+          />
+          <div className="space-y-0.5 min-w-0">
+            <div className="text-xs font-semibold text-primary flex items-center gap-2 flex-wrap">
+              <span>打开阅读章节时自动预合成缺失音频</span>
+              {draft.provider === 'browser' && (
+                <span className="text-[10px] font-medium text-muted">仅在线引擎生效</span>
+              )}
+            </div>
+            <p className="text-[11px] text-secondary leading-relaxed m-0">
+              使用在线 TTS 引擎打开任意章节时自动补齐未缓存句子（按 1.0x 统一缓存，播放时本地实时变速不重复计费；批量导入整本 EPUB 不会整本触发）。
+            </p>
+          </div>
+        </label>
       </div>
 
       {/* Step 3: Speed + audition + save */}

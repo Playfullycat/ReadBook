@@ -1,4 +1,6 @@
 import type {
+  AiModelsFetchRequestInput,
+  AiModelsListResult,
   AiSettingsUpdateInput,
   AiTestRequestInput,
   AiTestResult,
@@ -13,6 +15,7 @@ import type {
   BookDetail,
   BookSummary,
   ChapterContent,
+  ChapterTtsStatusResponse,
   ChapterWebImportInput,
   ChapterWebImportResponse,
   ChapterWebPromptInput,
@@ -49,6 +52,7 @@ import type {
   FishVoiceListRequestInput,
   FishVoiceListResponse,
   TtsCacheStats,
+  TtsPrefetchJobSummary,
   TtsSpeakRequestInput,
   TtsSettingsUpdateInput,
   TtsTestRequestInput,
@@ -63,6 +67,8 @@ import type {
   VocabListResponse,
   VocabProfile,
   VocabStats,
+  WordRootLookupInput,
+  WordRootsInfo,
   WorkoutPlan
 } from '@readbook/shared';
 
@@ -148,6 +154,22 @@ export const api = {
     const data = await res.json().catch(() => ({ ok: false, model: input.model || '', latencyMs: 0, error: `HTTP ${res.status}` }));
     return data as AiTestResult;
   },
+  fetchAiModels: async (input: AiModelsFetchRequestInput): Promise<AiModelsListResult> => {
+    const res = await fetch('/api/settings/fetch-models', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input)
+    });
+    if (res.status === 401) {
+      notifyIfUnauthorized(401, '/api/settings/fetch-models');
+      return { ok: false, models: [], latencyMs: 0, error: '登录会话已过期，请重新登录' };
+    }
+    const data = await res
+      .json()
+      .catch(() => ({ ok: false, models: [], latencyMs: 0, error: `HTTP ${res.status}` }));
+    return data as AiModelsListResult;
+  },
   updateReaderSettings: (input: ReaderSettings) =>
     request<ReaderSettings>('/api/settings/reader', {
       method: 'PUT',
@@ -226,6 +248,19 @@ export const api = {
   clearTtsCache: () =>
     request<{ clearedFiles: number }>('/api/tts/cache', {
       method: 'DELETE'
+    }),
+  getChapterTtsStatus: (bookId: string, chapterIndex: number) =>
+    request<ChapterTtsStatusResponse>(
+      `/api/tts/chapter-status?bookId=${encodeURIComponent(bookId)}&chapterIndex=${chapterIndex}`
+    ),
+  startChapterTtsPrefetch: (bookId: string, chapterIndex: number) =>
+    request<{ job: TtsPrefetchJobSummary }>('/api/tts/prefetch-chapter', {
+      method: 'POST',
+      body: JSON.stringify({ bookId, chapterIndex })
+    }),
+  cancelTtsPrefetchJob: (jobId: string) =>
+    request<{ job: TtsPrefetchJobSummary }>(`/api/tts/prefetch-jobs/${jobId}/cancel`, {
+      method: 'POST'
     }),
 
   listBooks: () => request<{ books: BookSummary[] }>('/api/books'),
@@ -312,6 +347,11 @@ export const api = {
     }
   ) =>
     request<PhraseLookupResponse>('/api/analysis/lookup', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    }),
+  analyzeWordRoots: (input: WordRootLookupInput) =>
+    request<WordRootsInfo>('/api/analysis/word-roots', {
       method: 'POST',
       body: JSON.stringify(input)
     }),
@@ -430,28 +470,47 @@ export const api = {
     ),
   listStudioCreations: () => request<{ creations: BookDetail[] }>('/api/studio/creations'),
   generateStudioArticle: (input: GenerateArticleInput) =>
-    request<{ book: BookDetail; usedReviewPhrases: string[] }>('/api/studio/articles', {
-      method: 'POST',
-      body: JSON.stringify(input)
-    }),
+    request<{
+      book: BookDetail;
+      usedReviewPhrases: string[];
+      ttsPrefetchStarted?: boolean;
+      annotationQueued?: boolean;
+    }>(
+      '/api/studio/articles',
+      {
+        method: 'POST',
+        body: JSON.stringify(input)
+      }
+    ),
   createStudioNovelOutline: (input: CreateNovelInput) =>
     request<{ book: BookDetail; usedReviewPhrases: string[] }>('/api/studio/novels/outline', {
       method: 'POST',
       body: JSON.stringify(input)
     }),
   createStudioNovel: (input: CreateNovelInput) =>
-    request<{ book: BookDetail; usedReviewPhrases: string[] }>('/api/studio/novels', {
-      method: 'POST',
-      body: JSON.stringify(input)
-    }),
-  continueStudioNovel: (bookId: string, input: ContinueNovelInput) =>
-    request<{ book: BookDetail; newChapterIndex: number; usedReviewPhrases: string[] }>(
-      `/api/studio/novels/${bookId}/next-chapter`,
+    request<{
+      book: BookDetail;
+      usedReviewPhrases: string[];
+      ttsPrefetchStarted?: boolean;
+      annotationQueued?: boolean;
+    }>(
+      '/api/studio/novels',
       {
         method: 'POST',
         body: JSON.stringify(input)
       }
     ),
+  continueStudioNovel: (bookId: string, input: ContinueNovelInput) =>
+    request<{
+      book: BookDetail;
+      newChapterIndex: number;
+      usedReviewPhrases: string[];
+      ttsPrefetchStarted?: boolean;
+      annotationQueued?: boolean;
+    }>(`/api/studio/novels/${bookId}/next-chapter`, {
+      method: 'POST',
+      body: JSON.stringify(input)
+    }),
   getStudioWebPrompt: (input: StudioWebTaskInput) =>
     request<StudioWebPromptResponse>('/api/studio/web-prompt', {
       method: 'POST',

@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   alignChunksToTokens,
   alignPhrasesToTokens,
+  alignSingleSentenceAnalysis,
   analyzeSentencesBatchWithAi,
   buildLocalFallbackAnalysis,
+  buildSingleSentenceDeepMessages,
   extractJsonObject
 } from '../lib/chunk-analyzer.js';
 import { tokenizeSentence } from '../lib/text-parser.js';
@@ -32,12 +34,10 @@ describe('AI Chunk & Phrase Analyzer Alignment', () => {
     expect(chunks[0].start).toBe(0);
     expect(chunks[chunks.length - 1].end).toBe(tokens.length - 1);
 
-    // Contiguous and gap-free
     for (let i = 1; i < chunks.length; i++) {
       expect(chunks[i].start).toBe(chunks[i - 1].end + 1);
     }
 
-    // Comma attaches cleanly to 3rd chunk ("with the new proposal,")
     expect(tokens.slice(chunks[2].start, chunks[2].end + 1)).toEqual([
       'with',
       'the',
@@ -74,7 +74,6 @@ describe('AI Chunk & Phrase Analyzer Alignment', () => {
     const texts = phrases.map((p) => p.text.toLowerCase());
     expect(texts).toContain('meeting group');
     expect(texts).toContain('move forward');
-    // Local supplement should also catch "in light of" and "at once" without colliding
     expect(texts).toContain('in light of');
     expect(texts).toContain('at once');
 
@@ -93,7 +92,6 @@ describe('AI Chunk & Phrase Analyzer Alignment', () => {
     );
 
     const fallback = buildLocalFallbackAnalysis({ id: 's1', text: sentence, tokens });
-    // Ensure "meeting group" stays inside the same chunk
     const mg = local.find((p) => p.lemma === 'meeting group')!;
     const enclosing = fallback.chunks.find((c) => mg.start >= c.start && mg.end <= c.end);
     expect(enclosing).toBeDefined();
@@ -115,7 +113,6 @@ describe('AI Chunk & Phrase Analyzer Alignment', () => {
       }>;
       batchSizesSeen.push(arr.length);
 
-      // Simulate timeout on the 2-sentence batch to trigger automatic bisect into 1 + 1
       if (arr.length > 1) {
         const abortErr = new Error('The operation was aborted');
         abortErr.name = 'AbortError';
@@ -191,5 +188,30 @@ describe('AI Chunk & Phrase Analyzer Alignment', () => {
 
     const r2 = resultMap.get('uuid-2')!;
     expect(r2.phrases.some((p) => p.text.toLowerCase() === 'in light of')).toBe(true);
+  });
+
+  it('uses rich single-sentence deep grammar prompt and deduplicates skeleton from points', () => {
+    const text = 'Remembering the spare key, Lin Hao knelt down and felt underneath the heavy flowerpot.';
+    const tokens = tokenizeSentence(text);
+    const [sys] = buildSingleSentenceDeepMessages({ id: 's-deep', text, tokens });
+    expect(sys.content).toContain('2-5 concrete');
+    expect(sys.content).not.toContain('<=25字');
+
+    const aligned = alignSingleSentenceAnalysis(
+      { id: 's-deep', text, tokens },
+      {
+        c: [[text, '想起备用钥匙，林浩蹲下在重花盆下摸索', '主干']],
+        g: {
+          sk: 'Lin Hao knelt down and felt underneath the flowerpot.',
+          pts: [
+            'Lin Hao knelt down and felt underneath the flowerpot.',
+            'Remembering the spare key 为现在分词短语作原因状语，逻辑主语与主句主语 Lin Hao 一致。',
+            'knelt down and felt 用并列一般过去时连续刻画动作。'
+          ]
+        }
+      }
+    );
+    expect(aligned.grammar?.skeleton).toBe('Lin Hao knelt down and felt underneath the flowerpot.');
+    expect(aligned.grammar?.points).toHaveLength(2);
   });
 });

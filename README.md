@@ -95,3 +95,10 @@ npm test
 3. 进入阅读器，尝试切换「原文 / 意群 / 顺译」，点击词组体验 `0ms` 秒开，点击顶栏「划分意群」亲自练习切分并请 AI 点评。
 4. 前往 **「AI 创作」** 测一下词汇量并生成你的第一部专属分级连载小说。
 5. 前往 **「备份恢复」** 配置坚果云 WebDAV 或 Cloudflare R2 定时加密备份，数据无忧。
+
+---
+
+## 开源离线数据致谢
+
+- **离线英汉词典（`offline-dict.tsv.gz`）**：基于 [skywind3000/ECDICT](https://github.com/skywind3000/ECDICT)（MIT 许可）精简编译。
+- **离线英语词根与词源库（`word-roots.json.gz`）**：基于 [Kaikki.org](https://kaikki.org/) 抽取的英文 [Wiktionary](https://en.wiktionary.org/) 词源数据（[CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) & GFDL）与 ECDICT 交叉索引编译。

@@ -8,6 +8,7 @@ import type {
   CreateNovelInput,
   GenerateArticleInput,
   NovelGenre,
+  SentencePhrase,
   StoryBible,
   StoryChapterPlan,
   StoryVocabTarget,
@@ -20,7 +21,10 @@ import type { DatabaseContext } from '../db/index.js';
 import type { SettingsService } from './settings.service.js';
 import type { BookService } from './book.service.js';
 import { AnalysisService, isAiReady } from './analysis.service.js';
+import type { PhraseLexiconService } from './phrase-lexicon.service.js';
 import type { VocabService } from './vocab.service.js';
+import type { TtsService } from './tts.service.js';
+import type { PreprocessService } from './preprocess.service.js';
 import { createChatCompletion } from '../lib/ai-client.js';
 import {
   alignSingleSentenceAnalysis,
@@ -64,7 +68,13 @@ const INLINE_PARAGRAPHS_SCHEMA = `[
         "c": [["Exact English", "地道英文", "主语"], ["sentence 1.", "句子1", "宾语"]],
         "p": [["English sentence", "英文句子", "复合名词"]],
         "t": "自然中文译文。",
-        "g": { "sk": "简短核心主干", "pts": ["<=25字关键语法或搭配要点"] }
+        "g": {
+          "sk": "Core English clause skeleton（简述主干结构）",
+          "pts": [
+            "拆解要点1：引用英文片段说明从句/分词/介词短语如何修饰主干",
+            "拆解要点2：说明时态/语态/地道句型或易错搭配亮点"
+          ]
+        }
       }
     ]
   ]`;
@@ -73,10 +83,10 @@ const INLINE_ANNOTATION_RULES = `
 Inline Chunk Reading Preprocessing Rules (include complete preprocessing directly inside "paragraphs"):
 - "paragraphs" MUST be an array of paragraphs, where EACH paragraph is an array of sentence objects in reading order.
 - "text": Exact English sentence. Use curly quotes (“...”) or escaped quotes (\\") for dialogue inside strings.
-- "c" (chunks): ${CHUNK_SPLITTING_RULE} Format: [exact_chunk_text, concise_zh_gloss(<=10字), brief_role(2-4字 like 主语/谓语/宾语/状语/定语/从句)].
+- "c" (chunks): ${CHUNK_SPLITTING_RULE} Format: [exact_chunk_text, concise_zh_gloss(<=10字), brief_role(2-5字 like 主干/介词短语/定语从句/状语从句/不定式/分词短语/补语/插入语)].
 - "p" (phrases): Extract ONLY genuinely useful 2-5 word collocations/phrasal verbs/idioms/compound nouns (max 4/sentence, NO single words, skip trivial combos like "in the"). Format: [exact_phrase_text, concise_zh_meaning(<=12字), type(复合名词/动词短语/介词短语/固定搭配/习语)]. Empty [] if none.
 - "t": Natural fluent Chinese translation of the sentence.
-- "g": {"sk":"简短句子主干","pts":["<=25字要点",...]} (include for medium/complex sentences; optional for very short dialogue lines).
+- "g": {"sk":"Core English clause skeleton（简述主干结构）","pts":["拆解要点1（25-60字，引用英文片段讲清修饰/从句/分词关系）","拆解要点2（时态/语态/地道句型亮点）"]} — provide 2-3 concrete points for medium/complex sentences (1 point for brief dialogue; never repeat sk verbatim).
 - "w" (chapter contextual glossary): ${CHAPTER_GLOSSARY_RULE}`;
 
 const MODEL_HINTS = {
@@ -363,6 +373,7 @@ function formatWebStudioPrompt(systemPrompt: string, userPrompt: string): string
 
 export class StudioService {
   private readonly continuingBooks = new Set<string>();
+  private readonly phraseLexiconService: PhraseLexiconService;
 
   constructor(
     private readonly dbCtx: DatabaseContext,
@@ -370,8 +381,14 @@ export class StudioService {
     private readonly bookService: BookService,
     private readonly analysisService: AnalysisService,
     private readonly vocabService: VocabService,
-    private readonly fetchImpl?: typeof fetch
-  ) {}
+    private readonly fetchImpl?: typeof fetch,
+    phraseLexiconService?: PhraseLexiconService,
+    private readonly ttsService?: TtsService,
+    private readonly preprocessService?: PreprocessService
+  ) {
+    this.phraseLexiconService =
+      phraseLexiconService ?? analysisService.getPhraseLexiconService();
+  }
 
   private requireAi() {
     const ai = this.settingsService.getAiRuntimeConfig();
@@ -379,6 +396,62 @@ export class StudioService {
       throw new Error('尚未配置 AI 接口，请先前往「系统设置」配置 API Key 与模型');
     }
     return ai;
+  }
+
+  private collectBookExplainedTerms(bookId: string, maxItems = 40): string[] {
+    const seen = new Set<string>();
+    const terms: string[] = [];
+    const addTerm = (raw: string | undefined) => {
+      if (!raw) return;
+      const clean = raw.replace(/\s+/g, ' ').trim();
+      const key = clean.toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      terms.push(clean);
+    };
+
+    const glossaryRows = this.dbCtx.db
+      .prepare(
+        `SELECT glossary_json
+         FROM chapters
+         WHERE book_id = ? AND glossary_json IS NOT NULL
+         ORDER BY chapter_index ASC`
+      )
+      .all(bookId) as Array<{ glossary_json: string }>;
+
+    for (const row of glossaryRows) {
+      try {
+        const entries = JSON.parse(row.glossary_json) as ChapterGlossaryEntry[];
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries) {
+          addTerm(entry.lemma || entry.word);
+          if (terms.length >= maxItems) return terms;
+        }
+      } catch {}
+    }
+
+    const phraseRows = this.dbCtx.db
+      .prepare(
+        `SELECT s.phrases_json
+         FROM sentences s
+         INNER JOIN chapters c ON c.id = s.chapter_id
+         WHERE c.book_id = ? AND s.phrases_json IS NOT NULL
+         ORDER BY c.chapter_index ASC, s.paragraph_index ASC, s.sentence_index ASC`
+      )
+      .all(bookId) as Array<{ phrases_json: string }>;
+
+    for (const row of phraseRows) {
+      try {
+        const phrases = JSON.parse(row.phrases_json) as SentencePhrase[];
+        if (!Array.isArray(phrases)) continue;
+        for (const p of phrases) {
+          addTerm(p.lemma || p.text);
+          if (terms.length >= maxItems) return terms;
+        }
+      } catch {}
+    }
+
+    return terms;
   }
 
   private pickTargetReviewPhrases(enabled: boolean, limit = 6): string[] {
@@ -422,8 +495,8 @@ export class StudioService {
     }));
 
     const batches: Array<typeof sentences> = [];
-    for (let i = 0; i < sentences.length; i += 6) {
-      batches.push(sentences.slice(i, i + 6));
+    for (let i = 0; i < sentences.length; i += 3) {
+      batches.push(sentences.slice(i, i + 3));
     }
 
     const concurrency = Math.max(1, Math.min(4, ai.concurrency || 3));
@@ -435,14 +508,20 @@ export class StudioService {
         if (idx >= batches.length) return;
         const batch = batches[idx];
         try {
+          const skipKnownPhrases =
+            this.phraseLexiconService.findKnownPhrasesForSentences(batch);
           const resultMap = await analyzeSentencesBatchWithAi({
             sentences: batch,
             mode: 'standard',
             baseUrl: ai.baseUrl,
             apiKey: ai.apiKey,
             model: ai.fastModel,
+            reasoningEffort: ai.fastReasoningEffort,
             timeoutMs: ai.timeoutMs,
-            fetchImpl: this.fetchImpl
+            fetchImpl: this.fetchImpl,
+            skipKnownPhrases,
+            extraSupplementMatcher: (tokens) =>
+              this.phraseLexiconService.detectLexiconPhrasesInTokens(tokens)
           });
           for (const s of batch) {
             const analyzed = resultMap.get(s.id);
@@ -456,6 +535,29 @@ export class StudioService {
 
     await Promise.all(Array.from({ length: Math.min(concurrency, batches.length) }, () => worker()));
     this.analysisService.recomputeChapterAndBookStatus(chapterId);
+  }
+
+  private async scheduleChapterAnnotation(
+    bookId: string,
+    chapterId: string,
+    chapterIndex: number
+  ): Promise<boolean> {
+    if (this.preprocessService) {
+      try {
+        this.preprocessService.enqueueJob({
+          bookId,
+          mode: 'standard',
+          scope: 'chapters',
+          firstN: 1,
+          chapterIndices: [chapterIndex]
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    await this.annotateChapterWithChunks(chapterId);
+    return false;
   }
 
   private insertChapterAndSentences(
@@ -514,6 +616,9 @@ export class StudioService {
     let hasInlineAnnotations = false;
     let maxAnalyzedLevel: 'none' | 'light' | 'standard' | 'deep' = 'none';
     let paragraphCursor = 0;
+    const extraSupplementMatcher = (tokens: string[]) =>
+      this.phraseLexiconService.detectLexiconPhrasesInTokens(tokens);
+    const harvestedPhrases: SentencePhrase[] = [];
 
     for (const para of paragraphs) {
       if (para.kind === 'plain') {
@@ -571,8 +676,12 @@ export class StudioService {
         const sentenceId = crypto.randomUUID();
         const aligned = alignSingleSentenceAnalysis(
           { id: sentenceId, text: cleanText, tokens },
-          item.raw
+          item.raw,
+          extraSupplementMatcher
         );
+        if (aligned.aiPhrases && aligned.aiPhrases.length > 0) {
+          harvestedPhrases.push(...aligned.aiPhrases);
+        }
         const level = inferAnalyzedMode(aligned);
         if (!meetsAnalysisLevel(maxAnalyzedLevel, level)) {
           maxAnalyzedLevel = level;
@@ -597,6 +706,10 @@ export class StudioService {
       if (sentenceCursor > 0) {
         paragraphCursor += 1;
       }
+    }
+
+    if (harvestedPhrases.length > 0) {
+      this.phraseLexiconService.harvestPhrases(harvestedPhrases, 'studio');
     }
 
     if (hasInlineAnnotations) {
@@ -664,6 +777,8 @@ Return STRICT JSON ONLY:
   ): Promise<{
     book: BookDetail;
     usedReviewPhrases: string[];
+    ttsPrefetchStarted: boolean;
+    annotationQueued: boolean;
   }> {
     const parsed = extractJsonObject<{
       title?: string;
@@ -722,9 +837,16 @@ Return STRICT JSON ONLY:
       throw err;
     }
 
+    let annotationQueued = false;
     if (shouldAnnotate && !hasInlineAnnotations && chapterId) {
-      await this.annotateChapterWithChunks(chapterId);
+      annotationQueued = await this.scheduleChapterAnnotation(bookId, chapterId, 0);
     }
+
+    const ttsPrefetchStarted =
+      this.ttsService?.triggerAutoPrefetchIfEnabled(bookId, 0, {
+        reason: 'ai_write',
+        override: input.autoPrefetchTts
+      }) ?? false;
 
     const fullTextLower = fullText.toLowerCase();
     const usedReviewPhrases = prepared.targetPhrases.filter((p) =>
@@ -732,12 +854,14 @@ Return STRICT JSON ONLY:
     );
 
     const book = this.bookService.getBookDetail(bookId)!;
-    return { book, usedReviewPhrases };
+    return { book, usedReviewPhrases, ttsPrefetchStarted, annotationQueued };
   }
 
   async generateArticle(input: GenerateArticleInput): Promise<{
     book: BookDetail;
     usedReviewPhrases: string[];
+    ttsPrefetchStarted: boolean;
+    annotationQueued: boolean;
   }> {
     const ai = this.requireAi();
     const prepared = this.prepareArticlePrompt(input);
@@ -746,12 +870,14 @@ Return STRICT JSON ONLY:
       baseUrl: ai.baseUrl,
       apiKey: ai.apiKey,
       model: ai.strongModel,
+      reasoningEffort: ai.strongReasoningEffort,
       messages: [
         { role: 'system', content: prepared.systemPrompt },
         { role: 'user', content: prepared.userPrompt }
       ],
       temperature: 0.75,
-      timeoutMs: Math.max(ai.timeoutMs, 60000),
+      stream: true,
+      timeoutMs: Math.max(ai.timeoutMs, 120000),
       responseFormatJson: true,
       fetchImpl: this.fetchImpl
     });
@@ -943,12 +1069,14 @@ Return STRICT JSON ONLY:
       baseUrl: ai.baseUrl,
       apiKey: ai.apiKey,
       model: ai.strongModel,
+      reasoningEffort: ai.strongReasoningEffort,
       messages: [
         { role: 'system', content: prepared.systemPrompt },
         { role: 'user', content: prepared.userPrompt }
       ],
       temperature: 0.75,
-      timeoutMs: Math.max(ai.timeoutMs, 75000),
+      stream: true,
+      timeoutMs: Math.max(ai.timeoutMs, 120000),
       responseFormatJson: true,
       fetchImpl: this.fetchImpl
     });
@@ -1036,6 +1164,8 @@ Return STRICT JSON ONLY:
   ): Promise<{
     book: BookDetail;
     usedReviewPhrases: string[];
+    ttsPrefetchStarted: boolean;
+    annotationQueued: boolean;
   }> {
     const parsed = extractJsonObject<{
       title?: string;
@@ -1169,19 +1299,30 @@ Return STRICT JSON ONLY:
       throw err;
     }
 
+    let annotationQueued = false;
     if (shouldAnnotate && !hasInlineAnnotations && chapterId) {
-      await this.annotateChapterWithChunks(chapterId);
+      annotationQueued = await this.scheduleChapterAnnotation(bookId, chapterId, 0);
     }
+
+    const ttsPrefetchStarted =
+      this.ttsService?.triggerAutoPrefetchIfEnabled(bookId, 0, {
+        reason: 'ai_write',
+        override: input.autoPrefetchTts
+      }) ?? false;
 
     return {
       book: this.bookService.getBookDetail(bookId)!,
-      usedReviewPhrases
+      usedReviewPhrases,
+      ttsPrefetchStarted,
+      annotationQueued
     };
   }
 
   async createNovel(input: CreateNovelInput): Promise<{
     book: BookDetail;
     usedReviewPhrases: string[];
+    ttsPrefetchStarted: boolean;
+    annotationQueued: boolean;
   }> {
     const ai = this.requireAi();
     const prepared = this.prepareNovelCreatePrompt(input);
@@ -1190,12 +1331,14 @@ Return STRICT JSON ONLY:
       baseUrl: ai.baseUrl,
       apiKey: ai.apiKey,
       model: ai.strongModel,
+      reasoningEffort: ai.strongReasoningEffort,
       messages: [
         { role: 'system', content: prepared.systemPrompt },
         { role: 'user', content: prepared.userPrompt }
       ],
       temperature: 0.82,
-      timeoutMs: Math.max(ai.timeoutMs, 75000),
+      stream: true,
+      timeoutMs: Math.max(ai.timeoutMs, 120000),
       responseFormatJson: true,
       fetchImpl: this.fetchImpl
     });
@@ -1264,13 +1407,22 @@ Return STRICT JSON ONLY:
       );
     }
 
+    const alreadyExplainedTerms =
+      nextChapterNumber >= 2 && inlineAnnotations
+        ? this.collectBookExplainedTerms(bookId, 40)
+        : [];
+
     const systemPrompt = `You are continuing the serialized graded-reader English novel "${existing.title}" by writing ONLY Chapter ${nextChapterNumber} of ${bible.targetChapters}.
 Maintain 100% continuity of characters, tone, and plot while strictly following:
 - Scope: Write ONLY Chapter ${nextChapterNumber} (~${wordsTarget} English words across 5-8 paragraphs). NEVER dump multiple chapters or skip ahead to future chapters in one response.
 - CEFR Level: ${bible.cefrLevel} (approx. ${bible.vocabSize} words)
 - Include natural, idiomatic English phrases & collocations suitable for Chunk Reading${
       vocabDirectives.length > 0 ? `\n${vocabDirectives.join('\n')}` : ''
-    }${inlineAnnotations ? INLINE_ANNOTATION_RULES : ''}
+    }${inlineAnnotations ? INLINE_ANNOTATION_RULES : ''}${
+      alreadyExplainedTerms.length > 0
+        ? `\n- Already explained in earlier chapters of this novel (SKIP in "w" and "p" unless their meaning clearly shifts here): ${alreadyExplainedTerms.join(', ')}`
+        : ''
+    }
 
 Return STRICT JSON ONLY:
 {
@@ -1342,6 +1494,8 @@ Return STRICT JSON ONLY:
     book: BookDetail;
     newChapterIndex: number;
     usedReviewPhrases: string[];
+    ttsPrefetchStarted: boolean;
+    annotationQueued: boolean;
   }> {
     const parsed = extractJsonObject<{
       chapterTitle?: string;
@@ -1441,14 +1595,23 @@ Return STRICT JSON ONLY:
 
     const shouldAnnotate =
       Boolean(input.annotateChunks) && isAiReady(this.settingsService.getAiRuntimeConfig());
+    let annotationQueued = false;
     if (shouldAnnotate && !hasInlineAnnotations && chapterId) {
-      await this.annotateChapterWithChunks(chapterId);
+      annotationQueued = await this.scheduleChapterAnnotation(bookId, chapterId, actualChapterIndex);
     }
+
+    const ttsPrefetchStarted =
+      this.ttsService?.triggerAutoPrefetchIfEnabled(bookId, actualChapterIndex, {
+        reason: 'ai_write',
+        override: input.autoPrefetchTts
+      }) ?? false;
 
     return {
       book: this.bookService.getBookDetail(bookId)!,
       newChapterIndex: actualChapterIndex,
-      usedReviewPhrases
+      usedReviewPhrases,
+      ttsPrefetchStarted,
+      annotationQueued
     };
   }
 
@@ -1459,6 +1622,8 @@ Return STRICT JSON ONLY:
     book: BookDetail;
     newChapterIndex: number;
     usedReviewPhrases: string[];
+    ttsPrefetchStarted: boolean;
+    annotationQueued: boolean;
   }> {
     const ai = this.requireAi();
     if (this.continuingBooks.has(bookId)) {
@@ -1472,12 +1637,14 @@ Return STRICT JSON ONLY:
         baseUrl: ai.baseUrl,
         apiKey: ai.apiKey,
         model: ai.strongModel,
+        reasoningEffort: ai.strongReasoningEffort,
         messages: [
           { role: 'system', content: prepared.systemPrompt },
           { role: 'user', content: prepared.userPrompt }
         ],
         temperature: 0.8,
-        timeoutMs: Math.max(ai.timeoutMs, 75000),
+        stream: true,
+        timeoutMs: Math.max(ai.timeoutMs, 120000),
         responseFormatJson: true,
         fetchImpl: this.fetchImpl
       });
@@ -1548,7 +1715,9 @@ Return STRICT JSON ONLY:
         kind: 'article',
         book: created.book,
         chapterIndex: 0,
-        usedReviewPhrases: created.usedReviewPhrases
+        usedReviewPhrases: created.usedReviewPhrases,
+        ttsPrefetchStarted: created.ttsPrefetchStarted,
+        annotationQueued: created.annotationQueued
       };
     }
 
@@ -1570,7 +1739,9 @@ Return STRICT JSON ONLY:
         kind: 'novel_create',
         book: created.book,
         chapterIndex: 0,
-        usedReviewPhrases: created.usedReviewPhrases
+        usedReviewPhrases: created.usedReviewPhrases,
+        ttsPrefetchStarted: created.ttsPrefetchStarted,
+        annotationQueued: created.annotationQueued
       };
     }
 
@@ -1591,7 +1762,9 @@ Return STRICT JSON ONLY:
         kind: 'novel_continue',
         book: created.book,
         chapterIndex: created.newChapterIndex,
-        usedReviewPhrases: created.usedReviewPhrases
+        usedReviewPhrases: created.usedReviewPhrases,
+        ttsPrefetchStarted: created.ttsPrefetchStarted,
+        annotationQueued: created.annotationQueued
       };
     } finally {
       this.continuingBooks.delete(task.bookId);

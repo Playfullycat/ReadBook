@@ -2,6 +2,7 @@ import {
   DEFAULT_READER_SETTINGS,
   DEFAULT_TTS_SETTINGS,
   DEFAULT_VOCAB_PROFILE,
+  type AiReasoningEffort,
   type AiSettingsUpdateInput,
   type AppSettingsPublic,
   type BackupSettingsPublic,
@@ -31,14 +32,28 @@ export interface AiRuntimeConfig {
   apiKey: string;
   fastModel: string;
   strongModel: string;
+  fastReasoningEffort: AiReasoningEffort;
+  strongReasoningEffort: AiReasoningEffort;
   timeoutMs: number;
   concurrency: number;
+}
+
+function isKeylessLocalEndpoint(baseUrl: string): boolean {
+  return /localhost|127\.0\.0\.1|ollama|host\.docker\.internal/i.test(baseUrl);
+}
+
+export function isAiReady(ai: AiRuntimeConfig): boolean {
+  if (!ai.baseUrl.trim()) return false;
+  if (ai.apiKey.trim().length > 0) return true;
+  return isKeylessLocalEndpoint(ai.baseUrl);
 }
 
 interface StoredAiConfig {
   baseUrl: string;
   fastModel: string;
   strongModel: string;
+  fastReasoningEffort?: AiReasoningEffort;
+  strongReasoningEffort?: AiReasoningEffort;
   timeoutMs: number;
   concurrency: number;
 }
@@ -66,6 +81,8 @@ export interface TtsRuntimeConfig {
   customHeaders: string;
   customBodyTemplate: string;
   fallbackToBrowser: boolean;
+  autoPrefetchChapter: boolean;
+  autoPrefetchAfterAiWrite: boolean;
 }
 
 type StoredTtsConfig = Omit<TtsRuntimeConfig, 'apiKey' | 'fishApiKey'>;
@@ -90,13 +107,17 @@ const DEFAULT_TTS_CONFIG: StoredTtsConfig = {
   customApiKeyHeader: DEFAULT_TTS_SETTINGS.customApiKeyHeader,
   customHeaders: DEFAULT_TTS_SETTINGS.customHeaders,
   customBodyTemplate: DEFAULT_TTS_SETTINGS.customBodyTemplate,
-  fallbackToBrowser: DEFAULT_TTS_SETTINGS.fallbackToBrowser
+  fallbackToBrowser: DEFAULT_TTS_SETTINGS.fallbackToBrowser,
+  autoPrefetchChapter: DEFAULT_TTS_SETTINGS.autoPrefetchChapter,
+  autoPrefetchAfterAiWrite: DEFAULT_TTS_SETTINGS.autoPrefetchAfterAiWrite
 };
 
 const DEFAULT_AI_CONFIG: StoredAiConfig = {
   baseUrl: 'https://api.deepseek.com/v1',
   fastModel: 'deepseek-chat',
   strongModel: 'deepseek-chat',
+  fastReasoningEffort: 'auto',
+  strongReasoningEffort: 'auto',
   timeoutMs: 90000,
   concurrency: 3
 };
@@ -197,15 +218,20 @@ export class SettingsService {
     const apiKey = this.getSecret('ai.apiKey');
     return {
       ...base,
+      fastReasoningEffort: base.fastReasoningEffort ?? 'auto',
+      strongReasoningEffort: base.strongReasoningEffort ?? 'auto',
       apiKey
     };
   }
 
   updateAiSettings(input: AiSettingsUpdateInput): AppSettingsPublic {
+    const prev = this.getAiRuntimeConfig();
     const stored: StoredAiConfig = {
       baseUrl: input.baseUrl.trim(),
       fastModel: input.fastModel.trim(),
       strongModel: input.strongModel.trim(),
+      fastReasoningEffort: input.fastReasoningEffort ?? prev.fastReasoningEffort ?? 'auto',
+      strongReasoningEffort: input.strongReasoningEffort ?? prev.strongReasoningEffort ?? 'auto',
       timeoutMs: input.timeoutMs,
       concurrency: input.concurrency
     };
@@ -250,7 +276,9 @@ export class SettingsService {
       customApiKeyHeader: input.customApiKeyHeader.trim(),
       customHeaders: input.customHeaders.trim(),
       customBodyTemplate: input.customBodyTemplate.trim(),
-      fallbackToBrowser: input.fallbackToBrowser
+      fallbackToBrowser: input.fallbackToBrowser,
+      autoPrefetchChapter: input.autoPrefetchChapter,
+      autoPrefetchAfterAiWrite: input.autoPrefetchAfterAiWrite
     };
     this.setRaw('tts.config', JSON.stringify(stored), false);
 
@@ -424,6 +452,8 @@ export class SettingsService {
         apiKeyMasked: maskSecret(ai.apiKey),
         fastModel: ai.fastModel,
         strongModel: ai.strongModel,
+        fastReasoningEffort: ai.fastReasoningEffort,
+        strongReasoningEffort: ai.strongReasoningEffort,
         timeoutMs: ai.timeoutMs,
         concurrency: ai.concurrency
       },
@@ -451,7 +481,9 @@ export class SettingsService {
         customApiKeyHeader: tts.customApiKeyHeader,
         customHeaders: tts.customHeaders,
         customBodyTemplate: tts.customBodyTemplate,
-        fallbackToBrowser: tts.fallbackToBrowser
+        fallbackToBrowser: tts.fallbackToBrowser,
+        autoPrefetchChapter: tts.autoPrefetchChapter,
+        autoPrefetchAfterAiWrite: tts.autoPrefetchAfterAiWrite
       },
       reader: this.getReaderSettings(),
       vocabProfile: this.getVocabProfile(),

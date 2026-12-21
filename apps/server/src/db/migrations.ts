@@ -155,6 +155,39 @@ export const MIGRATIONS: Migration[] = [
     sql: `
       ALTER TABLE chapters ADD COLUMN glossary_json TEXT;
     `
+  },
+  {
+    version: 3,
+    name: '003_phrase_lexicon',
+    sql: `
+      CREATE TABLE IF NOT EXISTS phrase_lexicon (
+        normalized_lemma TEXT PRIMARY KEY,
+        lemma TEXT NOT NULL,
+        variants_json TEXT NOT NULL DEFAULT '[]',
+        type TEXT NOT NULL DEFAULT '固定搭配',
+        meaning TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'ai' CHECK (source IN ('ai', 'web_ai', 'studio', 'user')),
+        hit_count INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_phrase_lexicon_hits ON phrase_lexicon(hit_count DESC, updated_at DESC);
+    `
+  },
+  {
+    version: 4,
+    name: '004_word_roots',
+    sql: `
+      CREATE TABLE IF NOT EXISTS word_roots (
+        normalized_lemma TEXT PRIMARY KEY,
+        lemma TEXT NOT NULL,
+        morphemes_json TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'ai' CHECK (source IN ('ai')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `
   }
 ];
 

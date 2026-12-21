@@ -3,7 +3,6 @@ import { Link } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   joinTokens,
-  type ChapterGlossaryEntry,
   type PhraseLookupResponse,
   type SentenceChunk,
   type SentenceRecord
@@ -22,6 +21,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useTtsState } from '../lib/tts';
+import { WordRootsPanel } from './WordRootsPanel';
 
 export interface ActiveLookupTarget {
   sentence: SentenceRecord;
@@ -36,24 +36,10 @@ export interface ActiveLookupTarget {
   };
 }
 
-function normalizeClientToken(raw: string): string {
-  let clean = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[’‘`]/g, "'")
-    .replace(/^[^a-z]+|[^a-z]+$/g, '');
-  if (clean.endsWith("'s") && clean.length > 3) {
-    clean = clean.slice(0, -2);
-  }
-  return clean;
-}
-
 interface PhrasePopoverProps {
   target: ActiveLookupTarget;
   bookId: string;
   chapterId: string;
-  chapterGlossary?: ChapterGlossaryEntry[];
-  hasAiKey?: boolean;
   onSpeak: (text: string) => void;
   onClose: () => void;
   onOpenSentenceDrawer: (sentence: SentenceRecord) => void;
@@ -64,8 +50,6 @@ export function PhrasePopover({
   target,
   bookId,
   chapterId,
-  chapterGlossary,
-  hasAiKey,
   onSpeak,
   onClose,
   onOpenSentenceDrawer,
@@ -119,48 +103,6 @@ export function PhrasePopover({
     };
   }, [hasCustomSpan, preferWordOnly, forceAi, sentence, tokenIndex, enclosingChunk]);
 
-  const instantGlossaryHit: PhraseLookupResponse | null = useMemo(() => {
-    if (hasCustomSpan || forceAi || hasAiKey || instantPreprocessedHit) return null;
-    if (!chapterGlossary || chapterGlossary.length === 0) return null;
-    const rawToken = sentence.tokens[tokenIndex] ?? '';
-    const norm = normalizeClientToken(rawToken);
-    if (!norm) return null;
-    const hit = chapterGlossary.find(
-      (g) => normalizeClientToken(g.word) === norm || normalizeClientToken(g.lemma) === norm
-    );
-    if (!hit) return null;
-    return {
-      sentenceId: sentence.id,
-      matchedType: 'word',
-      start: tokenIndex,
-      end: tokenIndex,
-      text: rawToken,
-      lemma: hit.lemma || hit.word,
-      phonetic: hit.phonetic,
-      category: hit.pos || '语境词表',
-      meaning: hit.meaning,
-      note: hit.note,
-      canEnhanceWithAi: false,
-      chunk: enclosingChunk,
-      phrase: null,
-      sentenceTranslation: sentence.translation,
-      sentenceGrammar: sentence.grammar,
-      source: 'chapter_glossary',
-      latencyMs: 0
-    };
-  }, [
-    hasCustomSpan,
-    forceAi,
-    instantPreprocessedHit,
-    chapterGlossary,
-    sentence,
-    tokenIndex,
-    enclosingChunk,
-    hasAiKey
-  ]);
-
-  const instantHit = instantPreprocessedHit ?? instantGlossaryHit;
-
   useEffect(() => {
     setPreferWordOnly(false);
     setForceAi(false);
@@ -169,7 +111,7 @@ export function PhrasePopover({
   }, [sentence.id, tokenIndex, spanStart, spanEnd]);
 
   useEffect(() => {
-    if (instantHit) {
+    if (instantPreprocessedHit) {
       setLoading(false);
       setErrorMsg(null);
       return;
@@ -206,7 +148,7 @@ export function PhrasePopover({
       cancelled = true;
     };
   }, [
-    instantHit,
+    instantPreprocessedHit,
     sentence.id,
     tokenIndex,
     spanStart,
@@ -239,7 +181,7 @@ export function PhrasePopover({
     }
   });
 
-  const data = instantHit ?? liveResult;
+  const data = instantPreprocessedHit ?? liveResult;
   const clickedWord = sentence.tokens[tokenIndex] ?? '';
   const selectedSpanText = hasCustomSpan
     ? joinTokens(sentence.tokens.slice(spanStart!, spanEnd! + 1))
@@ -261,7 +203,7 @@ export function PhrasePopover({
 
   return (
     <div
-      className="fixed z-50 surface-card rounded-2xl shadow-2xl border overflow-hidden"
+      className="fixed z-50 surface-card rounded-2xl shadow-2xl border overflow-hidden max-h-[min(78vh,540px)] flex flex-col"
       style={{
         width: `${Math.min(POPOVER_W, viewportW - 24)}px`,
         left: `${left}px`,
@@ -272,7 +214,7 @@ export function PhrasePopover({
       onClick={(e) => e.stopPropagation()}
     >
       <div
-        className="px-4 py-3 border-b flex items-start justify-between gap-2"
+        className="px-4 py-3 border-b flex items-start justify-between gap-2 shrink-0"
         style={{
           borderColor: 'var(--border-subtle)',
           backgroundColor: 'var(--bg-subtle)'
@@ -320,9 +262,11 @@ export function PhrasePopover({
                       ? `离线基础词典 (${data.latencyMs}ms)`
                       : data.source === 'phrase_cache'
                         ? `缓存命中 (${data.latencyMs}ms)`
-                        : data.source === 'local_fallback'
-                          ? '本地词组库'
-                          : `AI 语境精讲 (${data.latencyMs}ms)`}
+                        : data.source === 'phrase_lexicon'
+                          ? `历史词组库 (${data.latencyMs}ms)`
+                          : data.source === 'local_fallback'
+                            ? '本地词组库'
+                            : `AI 语境精讲 (${data.latencyMs}ms)`}
               </span>
             </div>
           )}
@@ -353,7 +297,7 @@ export function PhrasePopover({
         </div>
       </div>
 
-      <div className="p-4 space-y-3">
+      <div className="p-4 space-y-3 overflow-y-auto">
         {loading ? (
           <div className="flex items-center gap-2.5 text-xs text-secondary py-3">
             <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent-primary)' }} />
@@ -451,6 +395,16 @@ export function PhrasePopover({
                   </button>
                 )}
               </div>
+            )}
+
+            {data.matchedType === 'word' && (
+              <WordRootsPanel
+                word={data.lemma || data.text}
+                sentenceContext={sentence.text}
+                wordRoots={data.wordRoots}
+                canAnalyzeWithAi={data.canAnalyzeRootsWithAi}
+                compact
+              />
             )}
 
             {chunkText && enclosingChunk && (

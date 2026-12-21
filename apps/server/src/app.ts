@@ -8,6 +8,8 @@ import type { DatabaseContext } from './db/index.js';
 import { SettingsService } from './services/settings.service.js';
 import { BookService } from './services/book.service.js';
 import { AnalysisService } from './services/analysis.service.js';
+import { PhraseLexiconService } from './services/phrase-lexicon.service.js';
+import { WordRootsService } from './services/word-roots.service.js';
 import { PreprocessService } from './services/preprocess.service.js';
 import { VocabService } from './services/vocab.service.js';
 import { TrainingService } from './services/training.service.js';
@@ -44,6 +46,8 @@ export interface CreatedApp {
   services: {
     settingsService: SettingsService;
     bookService: BookService;
+    phraseLexiconService: PhraseLexiconService;
+    wordRootsService: WordRootsService;
     analysisService: AnalysisService;
     preprocessService: PreprocessService;
     vocabService: VocabService;
@@ -64,12 +68,21 @@ export function createAppWithServices({
   const app = new Hono();
   const settingsService = new SettingsService(dbCtx, config);
   const bookService = new BookService(dbCtx, config);
-  const analysisService = new AnalysisService(dbCtx, settingsService, fetchImpl);
+  const phraseLexiconService = new PhraseLexiconService(dbCtx);
+  const wordRootsService = new WordRootsService(dbCtx, settingsService, fetchImpl);
+  const analysisService = new AnalysisService(
+    dbCtx,
+    settingsService,
+    fetchImpl,
+    phraseLexiconService,
+    wordRootsService
+  );
   const preprocessService = new PreprocessService(
     dbCtx,
     settingsService,
     analysisService,
-    fetchImpl
+    fetchImpl,
+    phraseLexiconService
   );
   const vocabService = new VocabService(dbCtx);
   const trainingService = new TrainingService(
@@ -80,16 +93,19 @@ export function createAppWithServices({
     vocabService,
     fetchImpl
   );
+  const ttsService = new TtsService(settingsService, config, fetchImpl, dbCtx);
   const studioService = new StudioService(
     dbCtx,
     settingsService,
     bookService,
     analysisService,
     vocabService,
-    fetchImpl
+    fetchImpl,
+    phraseLexiconService,
+    ttsService,
+    preprocessService
   );
   const backupService = new BackupService(dbCtx, config, fetchImpl, preprocessService);
-  const ttsService = new TtsService(settingsService, config, fetchImpl);
 
   app.use('*', securityHeadersMiddleware());
 
@@ -190,6 +206,8 @@ export function createAppWithServices({
     services: {
       settingsService,
       bookService,
+      phraseLexiconService,
+      wordRootsService,
       analysisService,
       preprocessService,
       vocabService,

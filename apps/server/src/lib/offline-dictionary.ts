@@ -21,7 +21,9 @@ export interface OfflineDictLookupResult {
 interface DictionaryIndex {
   entries: Map<string, OfflineDictEntry>;
   inflectionToLemmas: Map<string, string[]>;
+  degreeToLemmas: Map<string, string[]>;
   ownLemma: Map<string, string>;
+  ownLemmaIsDegree: Set<string>;
 }
 
 const POS_PREFIX_RE = /^(vt|vi|adj|adv|prep|conj|pron|art|num|int|aux|modal|det|n|v|a)\./i;
@@ -67,8 +69,10 @@ function ensureDictionaryIndex(): DictionaryIndex {
 
   const entries = new Map<string, OfflineDictEntry>();
   const inflectionToLemmas = new Map<string, string[]>();
+  const degreeToLemmas = new Map<string, string[]>();
   const ownLemma = new Map<string, string>();
-  cachedIndex = { entries, inflectionToLemmas, ownLemma };
+  const ownLemmaIsDegree = new Set<string>();
+  cachedIndex = { entries, inflectionToLemmas, degreeToLemmas, ownLemma, ownLemmaIsDegree };
 
   const assetPath = resolveDictAssetPath();
   if (!assetPath) {
@@ -106,6 +110,16 @@ function ensureDictionaryIndex(): DictionaryIndex {
 
     if (exchange) {
       const parts = exchange.split('/');
+      let ownFormFlags = '';
+      for (const part of parts) {
+        if (part.startsWith('1:')) {
+          ownFormFlags = part.slice(2).trim().toLowerCase();
+          break;
+        }
+      }
+      const isPureDegreeForm =
+        ownFormFlags.length > 0 && /^[rt]+$/.test(ownFormFlags);
+
       for (const part of parts) {
         const colon = part.indexOf(':');
         if (colon !== 1) continue;
@@ -116,17 +130,16 @@ function ensureDictionaryIndex(): DictionaryIndex {
         if (code === '0') {
           if (value !== word) {
             ownLemma.set(word, value);
-            addInflectionMapping(inflectionToLemmas, word, value);
+            if (isPureDegreeForm) {
+              ownLemmaIsDegree.add(word);
+              addInflectionMapping(degreeToLemmas, word, value);
+            } else {
+              addInflectionMapping(inflectionToLemmas, word, value);
+            }
           }
-        } else if (
-          code === 'p' ||
-          code === 'd' ||
-          code === 'i' ||
-          code === '3' ||
-          code === 's' ||
-          code === 'r' ||
-          code === 't'
-        ) {
+        } else if (code === 'r' || code === 't') {
+          addInflectionMapping(degreeToLemmas, value, word);
+        } else if (code === 'p' || code === 'd' || code === 'i' || code === '3' || code === 's') {
           addInflectionMapping(inflectionToLemmas, value, word);
         }
       }
@@ -148,7 +161,7 @@ export function normalizeLookupToken(raw: string): string {
   return clean;
 }
 
-function buildSuffixFallbackCandidates(word: string): string[] {
+function buildSuffixFallbackCandidates(word: string, includeDegree = true): string[] {
   const out: string[] = [];
   const push = (candidate: string) => {
     if (candidate.length >= 2 && candidate !== word && !out.includes(candidate)) {
@@ -185,26 +198,28 @@ function buildSuffixFallbackCandidates(word: string): string[] {
       push(stem.slice(0, -1));
     }
   }
-  if (word.endsWith('ier') && word.length > 4) {
-    push(`${word.slice(0, -3)}y`);
-  }
-  if (word.endsWith('iest') && word.length > 5) {
-    push(`${word.slice(0, -4)}y`);
-  }
-  if (word.endsWith('er') && word.length > 3) {
-    const stem = word.slice(0, -2);
-    push(stem);
-    push(`${stem}e`);
-    if (stem.length >= 3 && stem[stem.length - 1] === stem[stem.length - 2]) {
-      push(stem.slice(0, -1));
+  if (includeDegree) {
+    if (word.endsWith('ier') && word.length > 4) {
+      push(`${word.slice(0, -3)}y`);
     }
-  }
-  if (word.endsWith('est') && word.length > 4) {
-    const stem = word.slice(0, -3);
-    push(stem);
-    push(`${stem}e`);
-    if (stem.length >= 3 && stem[stem.length - 1] === stem[stem.length - 2]) {
-      push(stem.slice(0, -1));
+    if (word.endsWith('iest') && word.length > 5) {
+      push(`${word.slice(0, -4)}y`);
+    }
+    if (word.endsWith('er') && word.length > 3) {
+      const stem = word.slice(0, -2);
+      push(stem);
+      push(`${stem}e`);
+      if (stem.length >= 3 && stem[stem.length - 1] === stem[stem.length - 2]) {
+        push(stem.slice(0, -1));
+      }
+    }
+    if (word.endsWith('est') && word.length > 4) {
+      const stem = word.slice(0, -3);
+      push(stem);
+      push(`${stem}e`);
+      if (stem.length >= 3 && stem[stem.length - 1] === stem[stem.length - 2]) {
+        push(stem.slice(0, -1));
+      }
     }
   }
   if (word.includes('-')) {
@@ -214,9 +229,13 @@ function buildSuffixFallbackCandidates(word: string): string[] {
   return out;
 }
 
-export function resolveWordCandidateLemmas(rawWord: string): string[] {
+export function resolveWordCandidateLemmas(
+  rawWord: string,
+  options?: { includeDegree?: boolean }
+): string[] {
   const norm = normalizeLookupToken(rawWord);
   if (!norm) return [];
+  const includeDegree = options?.includeDegree ?? true;
 
   const index = ensureDictionaryIndex();
   const candidates: string[] = [norm];
@@ -227,14 +246,23 @@ export function resolveWordCandidateLemmas(rawWord: string): string[] {
   };
 
   const own = index.ownLemma.get(norm);
-  if (own) add(own);
+  if (own && (includeDegree || !index.ownLemmaIsDegree.has(norm))) {
+    add(own);
+  }
 
   const mapped = index.inflectionToLemmas.get(norm);
   if (mapped) {
     for (const lemma of mapped) add(lemma);
   }
 
-  for (const fallback of buildSuffixFallbackCandidates(norm)) {
+  if (includeDegree) {
+    const degreeMapped = index.degreeToLemmas.get(norm);
+    if (degreeMapped) {
+      for (const lemma of degreeMapped) add(lemma);
+    }
+  }
+
+  for (const fallback of buildSuffixFallbackCandidates(norm, includeDegree)) {
     add(fallback);
   }
 
@@ -259,8 +287,12 @@ export function lookupOfflineWord(rawWord: string): OfflineDictLookupResult | nu
     };
   }
 
-  const mapped = index.inflectionToLemmas.get(norm);
-  if (mapped) {
+  const mappedLists = [
+    index.inflectionToLemmas.get(norm),
+    index.degreeToLemmas.get(norm)
+  ];
+  for (const mapped of mappedLists) {
+    if (!mapped) continue;
     for (const lemma of mapped) {
       const entry = index.entries.get(lemma);
       if (entry) {

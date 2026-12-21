@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useTtsPlayer } from '../lib/tts';
+import { WordRootsPanel } from '../components/WordRootsPanel';
 
 const KIND_LABELS: Record<VocabItemKind, { label: string; badgeBg: string; badgeText: string }> = {
   phrase: {
@@ -78,7 +79,6 @@ export function PhrasebookPage() {
   const [bookFilter, setBookFilter] = useState('');
   const [dueOnly, setDueOnly] = useState(false);
 
-  // Add manual phrase modal
   const [addOpen, setAddOpen] = useState(false);
   const [addText, setAddText] = useState('');
   const [addKind, setAddKind] = useState<VocabItemKind>('phrase');
@@ -86,12 +86,10 @@ export function PhrasebookPage() {
   const [addNote, setAddNote] = useState('');
   const [addContext, setAddContext] = useState('');
 
-  // Inline edit state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editMeaning, setEditMeaning] = useState('');
   const [editNote, setEditNote] = useState('');
 
-  // Quick SM-2 Flashcard Review Session
   const [reviewQueue, setReviewQueue] = useState<VocabItemRecord[] | null>(null);
   const [reviewIndex, setReviewIndex] = useState(0);
   const [revealed, setRevealed] = useState(false);
@@ -193,7 +191,6 @@ export function PhrasebookPage() {
 
   return (
     <div className="space-y-6 pb-12">
-      {/* Header */}
       <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">词组与意群收藏本</h1>
@@ -226,7 +223,6 @@ export function PhrasebookPage() {
         </div>
       </header>
 
-      {/* Stats Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         <div className="surface-card rounded-2xl p-4">
           <div className="text-xs text-muted">总收藏表达</div>
@@ -255,7 +251,6 @@ export function PhrasebookPage() {
         </div>
       </div>
 
-      {/* Filter Bar */}
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative flex-1 min-w-[200px] max-w-sm">
           <Search className="w-4 h-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -327,7 +322,6 @@ export function PhrasebookPage() {
         </label>
       </div>
 
-      {/* List */}
       {vocabQuery.isLoading ? (
         <div className="flex items-center gap-2 text-secondary py-12">
           <Loader2 className="w-5 h-5 animate-spin" />
@@ -439,7 +433,6 @@ export function PhrasebookPage() {
                     )}
                   </div>
 
-                  {/* Right Actions & Mastery Meter */}
                   <div className="flex flex-col items-end gap-2 shrink-0">
                     <div className="flex items-center gap-1">
                       <button
@@ -472,7 +465,6 @@ export function PhrasebookPage() {
                       </button>
                     </div>
 
-                    {/* 5-level mastery dots */}
                     <div className="flex items-center gap-1" title={`掌握度 ${item.masteryLevel}/5`}>
                       {[1, 2, 3, 4, 5].map((lv) => (
                         <span
@@ -490,7 +482,16 @@ export function PhrasebookPage() {
                   </div>
                 </div>
 
-                {/* Context Sentence + Book Jump */}
+                {item.kind === 'word' &&
+                  item.wordRoots &&
+                  (item.wordRoots.morphemes.length > 0 || Boolean(item.wordRoots.etymology)) && (
+                    <WordRootsPanel
+                      word={item.lemma || item.text}
+                      wordRoots={item.wordRoots}
+                      compact
+                    />
+                  )}
+
                 {(item.contextSentence || item.bookTitle) && (
                   <div
                     className="rounded-xl px-3.5 py-2.5 text-xs space-y-1.5"
@@ -524,7 +525,6 @@ export function PhrasebookPage() {
         </div>
       )}
 
-      {/* Manual Add Phrase Modal */}
       {addOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45"
@@ -632,7 +632,6 @@ export function PhrasebookPage() {
         </div>
       )}
 
-      {/* SM-2 Flashcard Review Modal */}
       {reviewQueue && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]"
@@ -708,6 +707,17 @@ export function PhrasebookPage() {
                         <div className="text-xs text-secondary">{currentReviewItem.note}</div>
                       )}
                     </div>
+
+                    {currentReviewItem.kind === 'word' &&
+                      currentReviewItem.wordRoots &&
+                      (currentReviewItem.wordRoots.morphemes.length > 0 ||
+                        Boolean(currentReviewItem.wordRoots.etymology)) && (
+                        <WordRootsPanel
+                          word={currentReviewItem.lemma || currentReviewItem.text}
+                          wordRoots={currentReviewItem.wordRoots}
+                          compact
+                        />
+                      )}
 
                     <div className="grid grid-cols-4 gap-2">
                       {(

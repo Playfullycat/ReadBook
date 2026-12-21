@@ -10,24 +10,17 @@ export type TtsFishLatency = 'normal' | 'balanced';
 
 export interface TtsSettingsPublic {
   provider: TtsProvider;
-  /** English pronunciation / accent preference */
   accent: TtsAccent;
   /** Speech speed multiplier (0.5 - 2.0), shared by all engines */
   speed: number;
-
-  /** Browser Web Speech API */
   browserVoiceName: string;
   browserPitch: number;
-
-  /** Fish Audio (native, independent credentials) */
   hasFishApiKey: boolean;
   fishApiKeyMasked: string;
   fishModel: string;
   fishVoiceId: string;
   fishVoiceLabel: string;
   fishLatency: TtsFishLatency;
-
-  /** OpenAI-compatible & custom HTTP */
   baseUrl: string;
   hasApiKey: boolean;
   apiKeyMasked: string;
@@ -40,9 +33,36 @@ export interface TtsSettingsPublic {
   customApiKeyHeader: string;
   customHeaders: string;
   customBodyTemplate: string;
-
-  /** Automatically fall back to browser Web Speech if remote TTS fails */
   fallbackToBrowser: boolean;
+  autoPrefetchChapter: boolean;
+  autoPrefetchAfterAiWrite: boolean;
+}
+
+export type TtsPrefetchJobStatus = 'running' | 'done' | 'cancelled' | 'failed';
+
+export interface TtsPrefetchJobSummary {
+  id: string;
+  bookId: string;
+  chapterIndex: number;
+  status: TtsPrefetchJobStatus;
+  totalSentences: number;
+  cachedAtStart: number;
+  completedSentences: number;
+  failedSentences: number;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChapterTtsStatusResponse {
+  bookId: string;
+  chapterIndex: number;
+  supported: boolean;
+  reason?: string;
+  totalSentences: number;
+  cachedSentences: number;
+  missingSentences: number;
+  activeJob: TtsPrefetchJobSummary | null;
 }
 
 export interface TtsTestResult {
@@ -380,7 +400,9 @@ export const DEFAULT_TTS_SETTINGS: TtsSettingsPublic = {
   customHeaders: '',
   customBodyTemplate:
     '{"text": "{{text}}", "voice": "{{voice}}", "speed": {{speed}}, "lang": "{{lang}}"}',
-  fallbackToBrowser: true
+  fallbackToBrowser: true,
+  autoPrefetchChapter: false,
+  autoPrefetchAfterAiWrite: false
 };
 
 /** Extracts a 32-char Fish Audio model id from a raw id or a pasted fish.audio URL */

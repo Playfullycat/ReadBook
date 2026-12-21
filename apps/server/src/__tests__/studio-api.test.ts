@@ -265,7 +265,9 @@ describe('Stage 6: Vocab Quick Assessment & AI Studio (Articles + Serialized Nov
       expect(artData.book.sourceType).toBe('ai_article');
       expect(artData.book.levelTag).toBe('B2 · 6500词');
       expect(artData.usedReviewPhrases).toContain('meeting group');
+      expect(artData.annotationQueued).toBe(true);
 
+      await services.preprocessService.waitForIdle();
       const artCh = services.bookService.getChapterContent(artData.book.id, 0)!;
       expect(artCh.chapter.analysisStatus).toBe('done');
       expect(artCh.paragraphs[0].sentences[0].aiChunks?.length).toBeGreaterThanOrEqual(2);
@@ -307,6 +309,7 @@ describe('Stage 6: Vocab Quick Assessment & AI Studio (Articles + Serialized Nov
       const listRes = await app.request('/api/studio/creations');
       const listData = await listRes.json();
       expect(listData.creations).toHaveLength(2);
+      await services.preprocessService.waitForIdle();
     } finally {
       dbCtx.close();
     }
@@ -383,6 +386,7 @@ describe('Stage 6: Vocab Quick Assessment & AI Studio (Articles + Serialized Nov
       const ch1Data = await ch1Res.json();
       expect(ch1Data.newChapterIndex).toBe(0);
       expect(ch1Data.book.totalChapters).toBe(1);
+      await services.preprocessService.waitForIdle();
     } finally {
       dbCtx.close();
     }

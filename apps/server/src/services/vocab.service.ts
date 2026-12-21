@@ -5,9 +5,11 @@ import type {
   VocabItemKind,
   VocabItemRecord,
   VocabListResponse,
-  VocabStats
+  VocabStats,
+  WordRootsInfo
 } from '@readbook/shared';
 import type { DatabaseContext } from '../db/index.js';
+import { lookupCachedOrOfflineWordRoots } from './word-roots.service.js';
 
 interface VocabRow {
   id: string;
@@ -32,7 +34,7 @@ interface VocabRow {
   updated_at: string;
 }
 
-function mapVocabRow(row: VocabRow): VocabItemRecord {
+function mapVocabRow(row: VocabRow, wordRoots?: WordRootsInfo | null): VocabItemRecord {
   return {
     id: row.id,
     text: row.text,
@@ -40,6 +42,7 @@ function mapVocabRow(row: VocabRow): VocabItemRecord {
     kind: row.kind,
     meaning: row.meaning,
     phonetic: row.phonetic,
+    ...(row.kind === 'word' ? { wordRoots: wordRoots ?? null } : {}),
     note: row.note,
     contextSentence: row.context_sentence,
     bookId: row.book_id,
@@ -65,10 +68,15 @@ export interface Sm2NextState {
   nextReviewAtSql: string;
 }
 
-/**
- * Computes next SM-2 spaced repetition state from user recall rating (1..4).
- * 1 = Again (forgot), 2 = Hard (fuzzy), 3 = Good (remembered), 4 = Easy (instant recall).
- */
+const REVIEW_QUALITY = {
+  AGAIN: 1,
+  HARD: 2,
+  GOOD: 3,
+  EASY: 4
+} as const;
+
+const SIX_HOURS_IN_DAYS = 0.25;
+
 export function computeSm2Schedule(
   current: {
     repetitions: number;
@@ -84,17 +92,17 @@ export function computeSm2Schedule(
   let intervalDays = current.intervalDays;
   let masteryLevel = current.masteryLevel;
 
-  if (quality === 1) {
+  if (quality === REVIEW_QUALITY.AGAIN) {
     repetitions = 0;
     ease = Math.max(1.3, Number((ease - 0.2).toFixed(2)));
-    intervalDays = 0.25; // Review again in 6 hours
+    intervalDays = SIX_HOURS_IN_DAYS;
     masteryLevel = Math.max(0, masteryLevel - 1);
-  } else if (quality === 2) {
+  } else if (quality === REVIEW_QUALITY.HARD) {
     repetitions = Math.max(1, repetitions);
     ease = Math.max(1.3, Number((ease - 0.15).toFixed(2)));
     intervalDays = Math.max(1, Number((intervalDays * 1.2).toFixed(1)));
     masteryLevel = Math.min(5, Math.max(1, masteryLevel));
-  } else if (quality === 3) {
+  } else if (quality === REVIEW_QUALITY.GOOD) {
     if (repetitions === 0) {
       intervalDays = 1;
     } else if (repetitions === 1) {
@@ -105,7 +113,6 @@ export function computeSm2Schedule(
     repetitions += 1;
     masteryLevel = Math.min(5, masteryLevel + 1);
   } else {
-    // Easy
     if (repetitions === 0) {
       intervalDays = 4;
     } else {
@@ -130,6 +137,18 @@ export function computeSm2Schedule(
 
 export class VocabService {
   constructor(private readonly dbCtx: DatabaseContext) {}
+
+  private hydrateRow(row: VocabRow): VocabItemRecord {
+    if (row.kind !== 'word') {
+      return mapVocabRow(row);
+    }
+    const primary = row.lemma?.trim() || row.text;
+    let wordRoots = lookupCachedOrOfflineWordRoots(this.dbCtx.db, primary);
+    if (!wordRoots && row.text && primary !== row.text) {
+      wordRoots = lookupCachedOrOfflineWordRoots(this.dbCtx.db, row.text);
+    }
+    return mapVocabRow(row, wordRoots);
+  }
 
   private selectBaseQuery = `
     SELECT
@@ -216,7 +235,7 @@ export class VocabService {
       .all(...params) as unknown as VocabRow[];
 
     return {
-      items: rows.map(mapVocabRow),
+      items: rows.map((row) => this.hydrateRow(row)),
       stats: this.getStats()
     };
   }
@@ -225,7 +244,7 @@ export class VocabService {
     const row = this.dbCtx.db
       .prepare(`${this.selectBaseQuery} WHERE v.id = ?`)
       .get(id) as unknown as VocabRow | undefined;
-    return row ? mapVocabRow(row) : null;
+    return row ? this.hydrateRow(row) : null;
   }
 
   createOrUpsertItem(input: CreateVocabItemInput): { item: VocabItemRecord; alreadyExisted: boolean } {

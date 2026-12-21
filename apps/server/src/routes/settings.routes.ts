@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import {
+  aiModelsFetchRequestSchema,
   aiSettingsUpdateSchema,
   aiTestRequestSchema,
   passwordUpdateSchema,
@@ -9,7 +10,7 @@ import {
 } from '@readbook/shared';
 import type { ServerConfig } from '../config.js';
 import type { SettingsService } from '../services/settings.service.js';
-import { testAiConnection } from '../lib/ai-client.js';
+import { listAvailableAiModels, testAiConnection } from '../lib/ai-client.js';
 import {
   clearSessionCookie,
   createSessionToken,
@@ -55,6 +56,11 @@ export function createSettingsRoutes(
     const model =
       parsed.data.model ||
       (parsed.data.target === 'strong' ? runtime.strongModel : runtime.fastModel);
+    const reasoningEffort =
+      parsed.data.reasoningEffort ??
+      (parsed.data.target === 'strong'
+        ? runtime.strongReasoningEffort
+        : runtime.fastReasoningEffort);
 
     if (
       parsed.data.baseUrl &&
@@ -79,7 +85,51 @@ export function createSettingsRoutes(
       baseUrl,
       apiKey,
       model,
+      reasoningEffort,
       timeoutMs: runtime.timeoutMs,
+      allowPrivateNetwork: config.allowPrivateNetworkUrls,
+      fetchImpl
+    });
+
+    return c.json(result, result.ok ? 200 : 502);
+  });
+
+  app.post('/fetch-models', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = aiModelsFetchRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ ok: false, models: [], latencyMs: 0, error: parsed.error.issues[0]?.message || '拉取参数无效' }, 400);
+    }
+
+    const runtime = settingsService.getAiRuntimeConfig();
+    const baseUrl = (parsed.data.baseUrl || runtime.baseUrl).trim();
+    const explicitKey =
+      parsed.data.apiKey !== undefined && parsed.data.apiKey.trim().length > 0
+        ? parsed.data.apiKey.trim()
+        : undefined;
+
+    if (
+      parsed.data.baseUrl &&
+      !explicitKey &&
+      runtime.apiKey.length > 0 &&
+      !isSameUrlOrigin(baseUrl, runtime.baseUrl)
+    ) {
+      return c.json(
+        {
+          ok: false,
+          models: [],
+          latencyMs: 0,
+          error: '更换接口地址拉取模型时，请重新输入对应的 API Key（或先保存新地址与密钥）'
+        },
+        400
+      );
+    }
+
+    const apiKey = explicitKey ?? runtime.apiKey;
+    const result = await listAvailableAiModels({
+      baseUrl,
+      apiKey,
+      timeoutMs: Math.min(runtime.timeoutMs, 20000),
       allowPrivateNetwork: config.allowPrivateNetworkUrls,
       fetchImpl
     });

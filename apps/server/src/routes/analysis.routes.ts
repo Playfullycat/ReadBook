@@ -6,7 +6,8 @@ import {
   critiqueChunksSchema,
   phraseLookupSchema,
   saveUserChunksSchema,
-  switchChunkSourceSchema
+  switchChunkSourceSchema,
+  wordRootLookupSchema
 } from '@readbook/shared';
 import type { AnalysisService } from '../services/analysis.service.js';
 import type { PreprocessService } from '../services/preprocess.service.js';
@@ -110,6 +111,26 @@ export function createAnalysisRoutes(
       const message = err instanceof Error ? err.message : '词组查询失败';
       const status = message.includes('不存在') ? 404 : 400;
       return c.json({ error: message }, status);
+    }
+  });
+
+  app.post('/word-roots', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = wordRootLookupSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message || '词根查询参数无效' }, 400);
+    }
+
+    try {
+      const result = await analysisService.analyzeWordRoots(
+        parsed.data.word,
+        parsed.data.sentenceContext
+      );
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '词根解析失败';
+      const isClientError = message.includes('尚未配置') || message.includes('有效');
+      return c.json({ error: message }, isClientError ? 400 : 502);
     }
   });
 

@@ -2,6 +2,7 @@ import {
   chunksToSplitIndices,
   joinTokens,
   splitIndicesToChunks,
+  type AiReasoningEffort,
   type BrokenPhraseWarning,
   type ChunkBoundaryDiff,
   type SentenceChunk,
@@ -166,6 +167,7 @@ export async function enhanceCritiqueWithAi(params: {
   baseUrl: string;
   apiKey: string;
   model: string;
+  reasoningEffort?: AiReasoningEffort;
   timeoutMs: number;
   fetchImpl?: typeof fetch;
 }): Promise<{ score: number; summary: string; tips: string[]; brokenPhrases: BrokenPhraseWarning[] }> {
@@ -196,6 +198,7 @@ Return STRICT JSON ONLY:
     baseUrl: params.baseUrl,
     apiKey: params.apiKey,
     model: params.model,
+    reasoningEffort: params.reasoningEffort,
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }

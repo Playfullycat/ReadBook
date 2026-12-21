@@ -7,7 +7,6 @@ import type {
   BookSourceType,
   BookSummary,
   ChapterContent,
-  ChapterGlossaryEntry,
   ChapterParagraph,
   ChapterSummary,
   ImportTextInput,
@@ -20,6 +19,7 @@ import type {
   UpdateBookInput
 } from '@readbook/shared';
 import type { DatabaseContext } from '../db/index.js';
+import { loadCumulativeChapterGlossary } from '../db/chapter-glossary.js';
 import type { ServerConfig } from '../config.js';
 import { isPathInsideDir, resolveContainedPath } from '../lib/url-guard.js';
 import {
@@ -61,7 +61,6 @@ interface ChapterRow {
   pre_reading_done: number;
   paragraph_count: number;
   sentence_count: number;
-  glossary_json?: string | null;
 }
 
 interface SentenceRow {
@@ -415,7 +414,6 @@ export class BookService {
         `SELECT
            c.id, c.book_id, c.chapter_index, c.title, c.word_count,
            c.analysis_status, c.analysis_level, c.progress_paragraph, c.pre_reading_done,
-           c.glossary_json,
            COALESCE(COUNT(DISTINCT s.paragraph_index), 0) AS paragraph_count,
            COALESCE(COUNT(s.id), 0) AS sentence_count
          FROM chapters c
@@ -464,7 +462,7 @@ export class BookService {
       .sort((a, b) => a[0] - b[0])
       .map(([paragraphIndex, sentences]) => ({ paragraphIndex, sentences }));
 
-    const glossary = safeParseJson<ChapterGlossaryEntry[]>(chapterRow.glossary_json ?? null) ?? [];
+    const glossary = loadCumulativeChapterGlossary(this.dbCtx.db, bookId, chapterIndex);
 
     return {
       book: {

@@ -25,6 +25,17 @@ const server = serve(
   }
 );
 
+const httpServer = server as unknown as {
+  requestTimeout?: number;
+  headersTimeout?: number;
+};
+if (typeof httpServer.requestTimeout === 'number') {
+  httpServer.requestTimeout = 600000;
+}
+if (typeof httpServer.headersTimeout === 'number') {
+  httpServer.headersTimeout = 605000;
+}
+
 let shuttingDown = false;
 
 async function shutdown(signal: string) {

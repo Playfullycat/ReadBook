@@ -25,7 +25,7 @@ describe('Core Stage 1 APIs', () => {
       const data = await res.json();
       expect(data.status).toBe('ok');
       expect(data.database.ready).toBe(true);
-      expect(data.database.schemaVersion).toBe(2);
+      expect(data.database.schemaVersion).toBe(4);
     } finally {
       dbCtx.close();
     }
@@ -52,7 +52,6 @@ describe('Core Stage 1 APIs', () => {
       expect(updated.ai.apiKeyMasked).toBe('sk-t••••4321');
       expect(JSON.stringify(updated)).not.toContain('sk-test-secret-987654321');
 
-      // Verify encrypted at rest in SQLite
       const rawRow = dbCtx.db
         .prepare("SELECT value, encrypted FROM settings WHERE key = 'ai.apiKey'")
         .get() as { value: string; encrypted: number };
@@ -145,7 +144,6 @@ describe('Core Stage 1 APIs', () => {
   it('enforces single-user password protection and cookie login when enabled', async () => {
     const { app, dbCtx } = createTestEnv();
     try {
-      // Enable password
       const enableRes = await app.request('/api/settings/security/password', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -153,15 +151,12 @@ describe('Core Stage 1 APIs', () => {
       });
       expect(enableRes.status).toBe(200);
 
-      // Unauthenticated request to /api/settings should now be rejected
       const unauthRes = await app.request('/api/settings');
       expect(unauthRes.status).toBe(401);
 
-      // /api/health stays public
       const healthRes = await app.request('/api/health');
       expect(healthRes.status).toBe(200);
 
-      // Wrong password rejected
       const badLogin = await app.request('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -169,7 +164,6 @@ describe('Core Stage 1 APIs', () => {
       });
       expect(badLogin.status).toBe(401);
 
-      // Correct password issues session cookie
       const goodLogin = await app.request('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -180,13 +174,11 @@ describe('Core Stage 1 APIs', () => {
       expect(setCookieHeader).toContain('readbook_session=');
       const cookiePair = setCookieHeader!.split(';')[0];
 
-      // Authenticated request succeeds
       const authedRes = await app.request('/api/settings', {
         headers: { Cookie: cookiePair }
       });
       expect(authedRes.status).toBe(200);
 
-      // Disable password
       const disableRes = await app.request('/api/settings/security/password', {
         method: 'PUT',
         headers: {
@@ -234,7 +226,6 @@ describe('Core Stage 1 APIs', () => {
       const swText = await swRes.text();
       expect(swText).toContain('readbook-shell-v2');
 
-      // Missing hashed /assets/* chunks after an upgrade must return 404, never SPA index.html
       const missingAssetRes = await app.request('/assets/old-chunk-deadbeef.js');
       expect(missingAssetRes.status).toBe(404);
     } finally {

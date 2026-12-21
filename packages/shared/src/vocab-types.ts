@@ -1,5 +1,6 @@
 import type { SentenceChunk } from './types.js';
 import type { SentenceRecord } from './book-types.js';
+import type { WordRootsInfo } from './analysis-types.js';
 
 export type VocabItemKind = 'phrase' | 'chunk' | 'word';
 
@@ -10,6 +11,7 @@ export interface VocabItemRecord {
   kind: VocabItemKind;
   meaning: string;
   phonetic: string;
+  wordRoots?: WordRootsInfo | null;
   note: string;
   contextSentence: string;
   bookId: string | null;

@@ -12,7 +12,7 @@ describe('SQLite Database & Migrations', () => {
     const dbCtx = createDatabase(dbPath);
     try {
       expect(dbCtx.journalMode).toBe('wal');
-      expect(dbCtx.schemaVersion).toBe(2);
+      expect(dbCtx.schemaVersion).toBe(4);
 
       const tables = dbCtx.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -27,6 +27,8 @@ describe('SQLite Database & Migrations', () => {
           'chapters',
           'sentences',
           'phrase_cache',
+          'phrase_lexicon',
+          'word_roots',
           'vocab_items',
           'preprocess_jobs',
           'training_sessions',
@@ -35,7 +37,7 @@ describe('SQLite Database & Migrations', () => {
       );
 
       dbCtx.reopen();
-      expect(dbCtx.schemaVersion).toBe(2);
+      expect(dbCtx.schemaVersion).toBe(4);
 
       const chapterCols = dbCtx.db
         .prepare("PRAGMA table_info('chapters')")

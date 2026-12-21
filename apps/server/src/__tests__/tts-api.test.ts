@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
 import { createDatabase } from '../db/index.js';
-import { createApp } from '../app.js';
+import { createApp, createAppWithServices } from '../app.js';
 import { buildOpenAiSpeechUrl, renderTtsTemplate } from '../lib/tts-client.js';
 
 function createTestEnv(fetchImpl?: typeof fetch) {
@@ -142,7 +142,7 @@ describe('TTS Settings, Synthesis Proxy & Cache APIs', () => {
         input: 'meeting group',
         voice: 'nova',
         response_format: 'mp3',
-        speed: 0.95,
+        speed: 1,
         instructions: 'Natural American English'
       });
 
@@ -375,7 +375,7 @@ describe('TTS Settings, Synthesis Proxy & Cache APIs', () => {
         reference_id: '933563129e564b19a115bedd57b7406a',
         format: 'mp3',
         latency: 'balanced',
-        prosody: { speed: 1.05 }
+        prosody: { speed: 1 }
       });
 
       // With empty voice -> reference_id automatically stripped so Fish Audio uses default voice
@@ -403,7 +403,7 @@ describe('TTS Settings, Synthesis Proxy & Cache APIs', () => {
         text: 'Default voice test.',
         format: 'mp3',
         latency: 'balanced',
-        prosody: { speed: 0.95 }
+        prosody: { speed: 1 }
       });
     } finally {
       dbCtx.close();
@@ -473,7 +473,7 @@ describe('TTS Settings, Synthesis Proxy & Cache APIs', () => {
         reference_id: '933563129e564b19a115bedd57b7406a',
         format: 'mp3',
         latency: 'balanced',
-        prosody: { speed: 1.1, volume: 0 }
+        prosody: { speed: 1, volume: 0 }
       });
 
       // Voice override on speak maps onto fishVoiceId for Fish provider
@@ -579,6 +579,389 @@ describe('TTS Settings, Synthesis Proxy & Cache APIs', () => {
       const mineUrl = new URL(seenUrls[1]);
       expect(mineUrl.searchParams.get('self')).toBe('true');
       expect(mineUrl.searchParams.get('language')).toBeNull();
+    } finally {
+      dbCtx.close();
+    }
+  });
+
+  it('synthesizes remote TTS at 1.0x and shares the same cache entry across different playback speeds', async () => {
+    const receivedSpeeds: number[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { speed: number };
+      receivedSpeeds.push(body.speed);
+      return new Response(Buffer.from('ID3-constant-speed-mp3'), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' }
+      });
+    };
+
+    const { app, dbCtx } = createTestEnv(mockFetch);
+    try {
+      await app.request('/api/settings/tts', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'openai_compatible',
+          accent: 'en-US',
+          speed: 0.85,
+          baseUrl: 'https://tts.example.com/v1',
+          apiKey: 'sk-speed-test',
+          model: 'tts-1',
+          voice: 'nova',
+          responseFormat: 'mp3'
+        })
+      });
+
+      const slow = await app.request('/api/tts/speak', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'The train departed early.', speed: 0.75 })
+      });
+      expect(slow.status).toBe(200);
+      expect(slow.headers.get('x-tts-cache')).toBe('MISS');
+
+      const fast = await app.request('/api/tts/speak', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'The train departed early.', speed: 1.25 })
+      });
+      expect(fast.status).toBe(200);
+      expect(fast.headers.get('x-tts-cache')).toBe('HIT');
+      expect(receivedSpeeds).toEqual([1]);
+    } finally {
+      dbCtx.close();
+    }
+  });
+
+  it('reports chapter TTS status, skips cached sentences, runs prefetch at concurrency 2, surfaces failures, and cancels cleanly', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const synthesizedTexts: string[] = [];
+    let gateResolvers: Array<() => void> = [];
+    let onTwoBlocked: (() => void) | null = null;
+    let blockUpstream = false;
+    let failUpstream = false;
+
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { input: string };
+      if (failUpstream) {
+        return new Response('Upstream unavailable', { status: 503 });
+      }
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      synthesizedTexts.push(body.input);
+
+      if (blockUpstream) {
+        await new Promise<void>((resolve) => {
+          gateResolvers.push(resolve);
+          if (gateResolvers.length === 2) {
+            onTwoBlocked?.();
+          }
+        });
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+
+      inFlight -= 1;
+      return new Response(Buffer.from(`ID3-${body.input}`), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' }
+      });
+    };
+
+    const config = loadConfig({ dbPath: ':memory:', envAuthPassword: null });
+    const dbCtx = createDatabase(':memory:');
+    const { app, services } = createAppWithServices({ config, dbCtx, fetchImpl: mockFetch });
+
+    try {
+      const importRes = await app.request('/api/books/import-text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Prefetch Test Book',
+          content: [
+            'First sentence is ready. Second sentence waits. Third sentence follows.',
+            'Fourth sentence arrives. Fifth sentence finishes. First sentence is ready.'
+          ].join('\n\n')
+        })
+      });
+      expect(importRes.status).toBe(201);
+      const created = await importRes.json();
+      const bookId = created.book.id as string;
+
+      const browserStatusRes = await app.request(
+        `/api/tts/chapter-status?bookId=${encodeURIComponent(bookId)}&chapterIndex=0`
+      );
+      expect(browserStatusRes.status).toBe(200);
+      const browserStatus = await browserStatusRes.json();
+      expect(browserStatus.supported).toBe(false);
+      expect(browserStatus.totalSentences).toBe(5);
+      expect(browserStatus.cachedSentences).toBe(0);
+
+      await app.request('/api/settings/tts', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'openai_compatible',
+          accent: 'en-US',
+          speed: 1.0,
+          baseUrl: 'https://tts.example.com/v1',
+          apiKey: 'sk-prefetch-key',
+          model: 'tts-1',
+          voice: 'nova',
+          responseFormat: 'mp3'
+        })
+      });
+
+      const warmRes = await app.request('/api/tts/speak', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'First sentence is ready.' })
+      });
+      expect(warmRes.status).toBe(200);
+      expect(synthesizedTexts).toEqual(['First sentence is ready.']);
+
+      const statusBeforeRes = await app.request(
+        `/api/tts/chapter-status?bookId=${encodeURIComponent(bookId)}&chapterIndex=0`
+      );
+      const statusBefore = await statusBeforeRes.json();
+      expect(statusBefore).toMatchObject({
+        supported: true,
+        totalSentences: 5,
+        cachedSentences: 1,
+        missingSentences: 4,
+        activeJob: null
+      });
+
+      const startRes1 = await app.request('/api/tts/prefetch-chapter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookId, chapterIndex: 0 })
+      });
+      expect(startRes1.status).toBe(200);
+      const { job: job1 } = await startRes1.json();
+      expect(job1.status).toBe('running');
+      expect(job1.cachedAtStart).toBe(1);
+      expect(job1.totalSentences).toBe(5);
+
+      const startRes2 = await app.request('/api/tts/prefetch-chapter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookId, chapterIndex: 0 })
+      });
+      const { job: job2 } = await startRes2.json();
+      expect(job2.id).toBe(job1.id);
+
+      await services.ttsService.waitForPrefetchIdle();
+
+      const finalJobRes = await app.request(`/api/tts/prefetch-jobs/${job1.id}`);
+      expect(finalJobRes.status).toBe(200);
+      const { job: finalJob } = await finalJobRes.json();
+      expect(finalJob.status).toBe('done');
+      expect(finalJob.completedSentences).toBe(5);
+      expect(finalJob.failedSentences).toBe(0);
+      expect(maxInFlight).toBe(2);
+      expect(synthesizedTexts).toHaveLength(5);
+
+      const statusAfterRes = await app.request(
+        `/api/tts/chapter-status?bookId=${encodeURIComponent(bookId)}&chapterIndex=0`
+      );
+      const statusAfter = await statusAfterRes.json();
+      expect(statusAfter.cachedSentences).toBe(5);
+      expect(statusAfter.missingSentences).toBe(0);
+
+      const alreadyCachedRes = await app.request('/api/tts/prefetch-chapter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookId, chapterIndex: 0 })
+      });
+      const { job: instantJob } = await alreadyCachedRes.json();
+      expect(instantJob.status).toBe('done');
+      expect(instantJob.cachedAtStart).toBe(5);
+      expect(synthesizedTexts).toHaveLength(5);
+
+      await app.request('/api/tts/cache', { method: 'DELETE' });
+      synthesizedTexts.length = 0;
+      gateResolvers = [];
+      blockUpstream = true;
+      const twoBlocked = new Promise<void>((resolve) => {
+        onTwoBlocked = resolve;
+      });
+
+      const cancelStartRes = await app.request('/api/tts/prefetch-chapter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookId, chapterIndex: 0 })
+      });
+      const { job: cancelTarget } = await cancelStartRes.json();
+      expect(cancelTarget.status).toBe('running');
+
+      await twoBlocked;
+
+      const cancelRes = await app.request(`/api/tts/prefetch-jobs/${cancelTarget.id}/cancel`, {
+        method: 'POST'
+      });
+      expect(cancelRes.status).toBe(200);
+      const { job: cancelledJob } = await cancelRes.json();
+      expect(cancelledJob.status).toBe('cancelled');
+
+      for (const release of gateResolvers) release();
+      await services.ttsService.waitForPrefetchIdle();
+
+      expect(synthesizedTexts.length).toBeLessThanOrEqual(2);
+      const afterCancelRes = await app.request(`/api/tts/prefetch-jobs/${cancelTarget.id}`);
+      const { job: afterCancel } = await afterCancelRes.json();
+      expect(afterCancel.status).toBe('cancelled');
+
+      await app.request('/api/tts/cache', { method: 'DELETE' });
+      blockUpstream = false;
+      failUpstream = true;
+
+      const failStartRes = await app.request('/api/tts/prefetch-chapter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookId, chapterIndex: 0 })
+      });
+      const { job: failedTarget } = await failStartRes.json();
+      await services.ttsService.waitForPrefetchIdle();
+
+      const statusFailedRes = await app.request(
+        `/api/tts/chapter-status?bookId=${encodeURIComponent(bookId)}&chapterIndex=0`
+      );
+      const statusFailed = await statusFailedRes.json();
+      expect(statusFailed.activeJob?.id).toBe(failedTarget.id);
+      expect(statusFailed.activeJob?.status).toBe('failed');
+      expect(statusFailed.activeJob?.errorMessage).toBeTruthy();
+
+      failUpstream = false;
+      const retryRes = await app.request('/api/tts/prefetch-chapter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookId, chapterIndex: 0 })
+      });
+      const { job: retryJob } = await retryRes.json();
+      expect(retryJob.id).not.toBe(failedTarget.id);
+      await services.ttsService.waitForPrefetchIdle();
+
+      const statusRecoveredRes = await app.request(
+        `/api/tts/chapter-status?bookId=${encodeURIComponent(bookId)}&chapterIndex=0`
+      );
+      const statusRecovered = await statusRecoveredRes.json();
+      expect(statusRecovered.cachedSentences).toBe(5);
+      expect(statusRecovered.activeJob).toBeNull();
+    } finally {
+      dbCtx.close();
+    }
+  });
+
+  it('auto-prefetches chapter TTS after Studio write when autoPrefetchAfterAiWrite is enabled and honors per-request override', async () => {
+    const synthesizedTexts: string[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { input: string };
+      synthesizedTexts.push(body.input);
+      return new Response(Buffer.from(`ID3-${body.input}`), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' }
+      });
+    };
+
+    const config = loadConfig({ dbPath: ':memory:', envAuthPassword: null });
+    const dbCtx = createDatabase(':memory:');
+    const { app, services } = createAppWithServices({ config, dbCtx, fetchImpl: mockFetch });
+
+    try {
+      const settingsPut = await app.request('/api/settings/tts', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'openai_compatible',
+          accent: 'en-US',
+          speed: 0.95,
+          baseUrl: 'https://tts.example.com/v1',
+          apiKey: 'sk-auto-prefetch',
+          model: 'tts-1',
+          voice: 'nova',
+          responseFormat: 'mp3',
+          autoPrefetchChapter: false,
+          autoPrefetchAfterAiWrite: true
+        })
+      });
+      expect(settingsPut.status).toBe(200);
+      const savedSettings = await settingsPut.json();
+      expect(savedSettings.tts.autoPrefetchChapter).toBe(false);
+      expect(savedSettings.tts.autoPrefetchAfterAiWrite).toBe(true);
+
+      const webImportRes = await app.request('/api/studio/web-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task: {
+            kind: 'article',
+            params: {
+              topic: 'Morning harbor walk',
+              style: 'story',
+              wordCount: 200,
+              annotateChunks: false
+            }
+          },
+          rawResponse: JSON.stringify({
+            title: 'Harbor Dawn',
+            description: '晨间港口短文',
+            paragraphs: [
+              'The quiet harbor woke beneath a pale sky. Small boats drifted past the stone pier.'
+            ]
+          })
+        })
+      });
+      expect(webImportRes.status).toBe(201);
+      const imported = await webImportRes.json();
+      expect(imported.ttsPrefetchStarted).toBe(true);
+      const bookId = imported.book.id as string;
+
+      await services.ttsService.waitForPrefetchIdle();
+
+      expect(synthesizedTexts).toEqual([
+        'The quiet harbor woke beneath a pale sky.',
+        'Small boats drifted past the stone pier.'
+      ]);
+
+      const statusRes = await app.request(
+        `/api/tts/chapter-status?bookId=${encodeURIComponent(bookId)}&chapterIndex=0`
+      );
+      const status = await statusRes.json();
+      expect(status).toMatchObject({
+        supported: true,
+        totalSentences: 2,
+        cachedSentences: 2,
+        missingSentences: 0
+      });
+
+      const suppressedRes = await app.request('/api/studio/web-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task: {
+            kind: 'article',
+            params: {
+              topic: 'Silent library afternoon',
+              style: 'story',
+              wordCount: 200,
+              annotateChunks: false,
+              autoPrefetchTts: false
+            }
+          },
+          rawResponse: JSON.stringify({
+            title: 'Library Rain',
+            description: '安静图书馆',
+            paragraphs: ['Rain drummed softly against the tall library windows.']
+          })
+        })
+      });
+      expect(suppressedRes.status).toBe(201);
+      const suppressed = await suppressedRes.json();
+      expect(suppressed.ttsPrefetchStarted).toBe(false);
+      await services.ttsService.waitForPrefetchIdle();
+      expect(synthesizedTexts).toHaveLength(2);
     } finally {
       dbCtx.close();
     }

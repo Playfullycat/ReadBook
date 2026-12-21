@@ -87,4 +87,6 @@ export interface StudioWebImportResponse {
   book: BookDetail;
   chapterIndex: number;
   usedReviewPhrases: string[];
+  ttsPrefetchStarted?: boolean;
+  annotationQueued?: boolean;
 }

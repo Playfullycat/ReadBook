@@ -9,6 +9,7 @@ import type {
 import type { DatabaseContext } from '../db/index.js';
 import type { SettingsService } from './settings.service.js';
 import { AnalysisService, isAiReady } from './analysis.service.js';
+import type { PhraseLexiconService } from './phrase-lexicon.service.js';
 import {
   analyzeSentencesBatchWithAi,
   isPermanentAiError,
@@ -104,12 +105,18 @@ export class PreprocessService {
   private readonly runStates = new Map<string, ActiveRunState>();
   private runningPromises: Promise<void>[] = [];
 
+  private readonly phraseLexiconService: PhraseLexiconService;
+
   constructor(
     private readonly dbCtx: DatabaseContext,
     private readonly settingsService: SettingsService,
     private readonly analysisService: AnalysisService,
-    private readonly fetchImpl?: typeof fetch
-  ) {}
+    private readonly fetchImpl?: typeof fetch,
+    phraseLexiconService?: PhraseLexiconService
+  ) {
+    this.phraseLexiconService =
+      phraseLexiconService ?? analysisService.getPhraseLexiconService();
+  }
 
   subscribe(listener: SseListener): () => void {
     this.listeners.add(listener);
@@ -579,6 +586,7 @@ export class PreprocessService {
     }
 
     const model = job.mode === 'deep' ? ai.strongModel : ai.fastModel;
+    const reasoningEffort = job.mode === 'deep' ? ai.strongReasoningEffort : ai.fastReasoningEffort;
     const effectiveTimeoutMs = Math.max(ai.timeoutMs || 60000, 60000);
     const concurrency = Math.max(1, Math.min(8, ai.concurrency || 3));
     let batchCursor = 0;
@@ -629,14 +637,21 @@ export class PreprocessService {
         const batch = batches[idx];
 
         try {
+          const skipKnownPhrases = this.phraseLexiconService.findKnownPhrasesForSentences(
+            batch.sentences
+          );
           const resultMap = await analyzeSentencesBatchWithAi({
             sentences: batch.sentences,
             mode: job.mode,
             baseUrl: ai.baseUrl,
             apiKey: ai.apiKey,
             model,
+            reasoningEffort,
             timeoutMs: effectiveTimeoutMs,
-            fetchImpl: this.fetchImpl
+            fetchImpl: this.fetchImpl,
+            skipKnownPhrases,
+            extraSupplementMatcher: (tokens) =>
+              this.phraseLexiconService.detectLexiconPhrasesInTokens(tokens)
           });
 
           const curState = this.runStates.get(jobId);
@@ -685,6 +700,9 @@ export class PreprocessService {
           for (const sent of ch.sentences) {
             if (!isContinuing()) break;
             try {
+              const skipKnownPhrases = this.phraseLexiconService.findKnownPhrasesForSentences([
+                sent
+              ]);
               const retryMap = await analyzeSentencesBatchWithAi({
                 sentences: [sent],
                 mode: job.mode,
@@ -692,7 +710,10 @@ export class PreprocessService {
                 apiKey: ai.apiKey,
                 model,
                 timeoutMs: effectiveTimeoutMs,
-                fetchImpl: this.fetchImpl
+                fetchImpl: this.fetchImpl,
+                skipKnownPhrases,
+                extraSupplementMatcher: (tokens) =>
+                  this.phraseLexiconService.detectLexiconPhrasesInTokens(tokens)
               });
               if (!isContinuing()) break;
               const saved = saveBatchResults(ch.chapterId, [sent], retryMap);

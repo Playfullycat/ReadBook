@@ -1,6 +1,7 @@
 import {
   joinTokens,
   type ActivePreprocessMode,
+  type AiReasoningEffort,
   type ChapterGlossaryEntry,
   type PreprocessMode,
   type SentenceChunk,
@@ -12,6 +13,8 @@ import { detectLocalPhrasesInTokens } from './local-phrases.js';
 import { lookupOfflineWord, normalizeLookupToken } from './offline-dictionary.js';
 
 export type { ActivePreprocessMode };
+
+export type PhraseSupplementMatcher = (tokens: string[]) => SentencePhrase[];
 
 export const CHUNK_SPLITTING_RULE =
   'Split each sentence sequentially into natural 3-7 word semantic chunks (use 1-2 words only for brief dialogue tags or standalone linkers; avoid choppy fragments) covering EVERY word unchanged. STRICTLY FORBIDDEN to break inside prepositional phrases (keep "in the dark forest" intact, NEVER "in the" + "dark forest"), infinitives (keep "to find out" / "decided to leave" intact), phrasal verbs (keep "move forward" / "turn on" intact), or compound nouns / determiner+noun phrases (keep "the old meeting group" intact).';
@@ -29,6 +32,7 @@ export interface AnalyzedSentencePayload {
   id: string;
   chunks: SentenceChunk[];
   phrases: SentencePhrase[];
+  aiPhrases?: SentencePhrase[];
   translation: string | null;
   grammar: SentenceGrammar | null;
 }
@@ -429,18 +433,22 @@ export interface RawAiSentenceResult {
   p?: RawPhraseEntry[];
   translation?: string;
   t?: string;
-  grammar?: {
-    skeleton?: string;
-    points?: string[];
-    sk?: string;
-    pts?: string[];
-  };
-  g?: {
-    skeleton?: string;
-    points?: string[];
-    sk?: string;
-    pts?: string[];
-  };
+  grammar?:
+    | string
+    | {
+        skeleton?: string;
+        points?: string[];
+        sk?: string;
+        pts?: string[];
+      };
+  g?:
+    | string
+    | {
+        skeleton?: string;
+        points?: string[];
+        sk?: string;
+        pts?: string[];
+      };
 }
 
 export function extractTextFromRawSentence(raw: RawAiSentenceResult): string {
@@ -460,33 +468,47 @@ export function extractTextFromRawSentence(raw: RawAiSentenceResult): string {
 
 export function alignSingleSentenceAnalysis(
   sentence: SentenceToAnalyze,
-  raw: RawAiSentenceResult
+  raw: RawAiSentenceResult,
+  extraSupplementMatcher?: PhraseSupplementMatcher
 ): AnalyzedSentencePayload {
   const chunks = alignChunksToTokens(sentence.tokens, normalizeRawChunks(raw.c ?? raw.chunks));
-  const phrases = alignPhrasesToTokens(
+  const aiPhrases = alignPhrasesToTokens(
     sentence.tokens,
     normalizeRawPhrases(raw.p ?? raw.phrases),
-    true
+    false
   );
+  const phrases = mergeSupplementPhrases(sentence.tokens, aiPhrases, extraSupplementMatcher, true);
   const rawTrans = raw.t ?? raw.translation;
   const translation = typeof rawTrans === 'string' && rawTrans.trim() ? rawTrans.trim() : null;
   const rawGrammar = raw.g ?? raw.grammar;
-  const skeleton = rawGrammar?.sk ?? rawGrammar?.skeleton;
-  const rawPoints = rawGrammar?.pts ?? rawGrammar?.points;
-  const grammar: SentenceGrammar | null =
-    typeof skeleton === 'string' && skeleton.trim()
-      ? {
-          skeleton: skeleton.trim(),
-          points: Array.isArray(rawPoints)
-            ? rawPoints.map((p) => String(p).trim()).filter(Boolean)
-            : []
-        }
-      : null;
+  let grammar: SentenceGrammar | null = null;
+  if (typeof rawGrammar === 'string' && rawGrammar.trim()) {
+    grammar = { skeleton: rawGrammar.trim(), points: [] };
+  } else if (rawGrammar && typeof rawGrammar === 'object') {
+    const skeleton = (rawGrammar.sk ?? rawGrammar.skeleton)?.trim() ?? '';
+    const rawPoints = rawGrammar.pts ?? rawGrammar.points;
+    const points = Array.isArray(rawPoints)
+      ? Array.from(
+          new Set(
+            rawPoints
+              .map((p) => String(p).trim())
+              .filter((p) => p.length > 0 && p !== skeleton)
+          )
+        )
+      : [];
+    if (skeleton || points.length > 0) {
+      grammar = {
+        skeleton: skeleton || points[0],
+        points: skeleton ? points : points.slice(1)
+      };
+    }
+  }
 
   return {
     id: sentence.id,
     chunks,
     phrases,
+    aiPhrases,
     translation,
     grammar
   };
@@ -672,7 +694,8 @@ export function alignChunksToTokens(
 export function alignPhrasesToTokens(
   tokens: string[],
   rawPhrases: RawAiPhrase[] | undefined,
-  includeLocalSupplement = true
+  includeLocalSupplement = true,
+  extraSupplementMatcher?: PhraseSupplementMatcher
 ): SentencePhrase[] {
   const normTokens = tokens.map(normalizeWord);
   const candidates: SentencePhrase[] = [];
@@ -743,38 +766,42 @@ export function alignPhrasesToTokens(
   }
 
   candidates.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
+  return mergeSupplementPhrases(tokens, candidates, extraSupplementMatcher, includeLocalSupplement);
+}
+
+function mergeSupplementPhrases(
+  tokens: string[],
+  primaryPhrases: SentencePhrase[],
+  extraSupplementMatcher?: PhraseSupplementMatcher,
+  includeLocalSupplement = true
+): SentencePhrase[] {
   const accepted: SentencePhrase[] = [];
   const used = new Array<boolean>(tokens.length).fill(false);
 
-  for (const p of candidates) {
-    let overlaps = false;
-    for (let i = p.start; i <= p.end; i++) {
-      if (used[i]) {
-        overlaps = true;
-        break;
-      }
-    }
-    if (!overlaps) {
-      for (let i = p.start; i <= p.end; i++) used[i] = true;
-      accepted.push(p);
-    }
-  }
-
-  if (includeLocalSupplement) {
-    const localMatches = detectLocalPhrasesInTokens(tokens);
-    for (const lp of localMatches) {
+  const mergeNonOverlapping = (items: SentencePhrase[]) => {
+    for (const p of items) {
       let overlaps = false;
-      for (let i = lp.start; i <= lp.end; i++) {
+      for (let i = p.start; i <= p.end; i++) {
         if (used[i]) {
           overlaps = true;
           break;
         }
       }
       if (!overlaps) {
-        for (let i = lp.start; i <= lp.end; i++) used[i] = true;
-        accepted.push(lp);
+        for (let i = p.start; i <= p.end; i++) used[i] = true;
+        accepted.push(p);
       }
     }
+  };
+
+  mergeNonOverlapping(primaryPhrases);
+
+  if (extraSupplementMatcher) {
+    mergeNonOverlapping(extraSupplementMatcher(tokens));
+  }
+
+  if (includeLocalSupplement) {
+    mergeNonOverlapping(detectLocalPhrasesInTokens(tokens));
   }
 
   return accepted.sort((a, b) => a.start - b.start);
@@ -845,7 +872,8 @@ export function buildLocalFallbackAnalysis(sentence: SentenceToAnalyze): Analyze
 
 export function buildBatchAnalysisMessages(
   sentences: Array<SentenceToAnalyze & { promptId?: string }>,
-  mode: ActivePreprocessMode
+  mode: ActivePreprocessMode,
+  skipKnownPhrases?: string[]
 ): ChatMessage[] {
   const includeTranslation = mode === 'standard' || mode === 'deep';
   const includeGrammar = mode === 'deep';
@@ -856,16 +884,26 @@ export function buildBatchAnalysisMessages(
     '"p":[["multi-word phrase","简短释义","类型"]]'
   ];
   if (includeTranslation) schemaFields.push('"t":"自然中文译文"');
-  if (includeGrammar) schemaFields.push('"g":{"sk":"简短主干","pts":["要点1","要点2"]}');
+  if (includeGrammar) {
+    schemaFields.push(
+      '"g":{"sk":"核心英文主干（简述句型结构）","pts":["拆解要点1：引用英文片段说明修饰/从句/分词关系","拆解要点2：时态/语态/地道搭配亮点"]}'
+    );
+  }
 
+  const cleanedSkip = (skipKnownPhrases ?? []).map((p) => p.trim()).filter(Boolean);
   const systemPrompt = [
     'English Chunk Reading (意群阅读) analyzer for Chinese learners. Output MINIFIED JSON ONLY (no markdown, no explanation, no reasoning).',
     'Rules:',
-    `1. c (chunks): ${CHUNK_SPLITTING_RULE} Format: [exact_text, concise_zh_gloss(<=10字), brief_role(2-4字 like 主语/谓语/宾语/状语/定语/从句)].`,
-    '2. p (phrases): Extract ONLY genuinely useful 2-5 word collocations/phrasal verbs/idioms/compound nouns (max 4/sentence, skip trivial combos like "in the"/"of a", NO single words). Format: [exact_text, concise_zh_meaning(<=12字), type(复合名词/动词短语/介词短语/固定搭配/习语)]. Empty [] if none.',
+    `1. c (chunks): ${CHUNK_SPLITTING_RULE} Format: [exact_text, concise_zh_gloss(<=12字), brief_role(2-5字 like 主干/介词短语/定语从句/状语从句/不定式/分词短语/补语/插入语)].`,
+    '2. p (phrases): Extract ONLY genuinely useful 2-5 word collocations/phrasal verbs/idioms/compound nouns (max 4/sentence, skip trivial combos like "in the"/"of a", NO single words). Format: [exact_text, concise_zh_meaning(<=14字), type(复合名词/动词短语/介词短语/固定搭配/习语)]. Empty [] if none.',
     includeTranslation ? '3. t: Natural fluent Chinese sentence translation.' : '3. Omit t to stay fast and concise.',
-    includeGrammar ? '4. g: {"sk":"concise core skeleton","pts":["<=25字要点",...]} (max 3 points).' : '',
-    `Schema: {"s":[{${schemaFields.join(',')}}]}`
+    includeGrammar
+      ? '4. g (deep grammar): {"sk":"extract core English clause skeleton + brief pattern (e.g. He worked as an apprentice（主+谓+介词短语）)","pts":[...]}. Provide 2-4 concrete Chinese points (25-65字 each) quoting exact English segments to explain clause/participle/modifier attachment, tense/voice nuance, and reusable patterns (1-2 points only for very brief simple lines; never repeat sk verbatim).'
+      : '',
+    `Schema: {"s":[{${schemaFields.join(',')}}]}`,
+    cleanedSkip.length > 0
+      ? `Known phrases already stored (SKIP in "p" unless their meaning clearly differs in this sentence): ${cleanedSkip.join(', ')}`
+      : ''
   ]
     .filter(Boolean)
     .join('\n');
@@ -880,6 +918,42 @@ export function buildBatchAnalysisMessages(
     {
       role: 'user',
       content: `Analyze these ${sentences.length} sentence(s) (${mode}):\n${JSON.stringify(userPayload)}`
+    }
+  ];
+}
+
+export function buildSingleSentenceDeepMessages(
+  sentence: SentenceToAnalyze & { promptId?: string },
+  skipKnownPhrases?: string[]
+): ChatMessage[] {
+  const cleanedSkip = (skipKnownPhrases ?? []).map((p) => p.trim()).filter(Boolean);
+  const systemPrompt = [
+    'You are a senior English syntax and Chunk Reading (意群阅读) teacher for Chinese learners.',
+    'Perform a thorough, teacher-grade deep breakdown of the single English sentence below. Output VALID JSON ONLY (no markdown, no explanation outside JSON).',
+    'Rules:',
+    `1. c (chunks): ${CHUNK_SPLITTING_RULE} Format: [exact_text, fluent_zh_gloss(<=14字), brief_role(2-5字 like 主干/介词短语/定语从句/状语从句/不定式/分词短语/补语/插入语)].`,
+    '2. p (phrases): Extract useful 2-5 word collocations, phrasal verbs, compound nouns, or idioms (max 5, NO single words). Format: [exact_text, contextual_zh_meaning, type(复合名词/动词短语/介词短语/固定搭配/习语), lemma, brief_usage_note]. Empty [] if none.',
+    '3. t: Natural, fluent Chinese translation faithful to tone and nuance.',
+    '4. g (detailed syntax & grammar breakdown):',
+    '   - "sk": Extract the core English clause skeleton and label its structural backbone in Chinese (e.g. "Lin Hao knelt down and felt underneath the flowerpot（主语 + 并列谓语）").',
+    '   - "pts": Provide 2-5 concrete, insightful Chinese analysis points (30-80字 each). Each point MUST cite the exact English segment and clearly explain:',
+    '     (a) how clauses, participles, infinitives, or prepositional phrases attach to and modify the main skeleton;',
+    '     (b) tense, aspect, passive/active voice, or mood nuance;',
+    '     (c) high-value reusable sentence patterns, transitions, or easily confused usages.',
+    '     Never repeat "sk" verbatim inside "pts". For a very short dialogue line, 2 concise points suffice.',
+    'Schema: {"s":[{"id":"0","c":[["chunk","顺译","角色"]],"p":[["phrase","释义","类型","lemma","用法提示"]],"t":"自然中文译文","g":{"sk":"核心英文主干（结构标注）","pts":["要点1","要点2","要点3"]}}]}',
+    cleanedSkip.length > 0
+      ? `Known phrases already stored (SKIP in "p" unless their meaning clearly differs in this sentence): ${cleanedSkip.join(', ')}`
+      : ''
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  return [
+    { role: 'system', content: systemPrompt },
+    {
+      role: 'user',
+      content: `Deep-analyze this sentence:\n${JSON.stringify([{ id: sentence.promptId ?? '0', text: sentence.text }])}`
     }
   ];
 }
@@ -969,9 +1043,10 @@ export function extractRawGlossary(rawContent: string): ChapterGlossaryEntry[] {
 
 export function buildWebAiBatchPrompt(
   sentences: Array<SentenceToAnalyze & { promptId?: string }>,
-  mode: ActivePreprocessMode
+  mode: ActivePreprocessMode,
+  skipKnownPhrases?: string[]
 ): string {
-  const [sys, usr] = buildBatchAnalysisMessages(sentences, mode);
+  const [sys, usr] = buildBatchAnalysisMessages(sentences, mode, skipKnownPhrases);
   return [
     sys.content,
     `5. w (chapter contextual glossary): ${CHAPTER_GLOSSARY_RULE}`,
@@ -998,7 +1073,7 @@ function rawItemMatchesSentenceWords(raw: RawAiSentenceResult, sent: SentenceToA
 export function parseBatchAnalysisResponse(
   rawContent: string,
   sentences: Array<SentenceToAnalyze & { promptId?: string }>,
-  options?: { allowIndexFallback?: boolean }
+  options?: { allowIndexFallback?: boolean; extraSupplementMatcher?: PhraseSupplementMatcher }
 ): {
   matched: Map<string, AnalyzedSentencePayload>;
   missing: SentenceToAnalyze[];
@@ -1095,7 +1170,7 @@ export function parseBatchAnalysisResponse(
       continue;
     }
 
-    matched.set(sent.id, alignSingleSentenceAnalysis(sent, raw));
+    matched.set(sent.id, alignSingleSentenceAnalysis(sent, raw, options?.extraSupplementMatcher));
   }
 
   return { matched, missing };
@@ -1169,13 +1244,19 @@ export async function analyzeSentencesBatchWithAi(params: {
   baseUrl: string;
   apiKey: string;
   model: string;
+  reasoningEffort?: AiReasoningEffort;
   timeoutMs: number;
   fetchImpl?: typeof fetch;
+  skipKnownPhrases?: string[];
+  extraSupplementMatcher?: PhraseSupplementMatcher;
 }): Promise<Map<string, AnalyzedSentencePayload>> {
   const { sentences, mode } = params;
   if (sentences.length === 0) return new Map();
 
-  const messages = buildBatchAnalysisMessages(sentences, mode);
+  const messages =
+    sentences.length === 1 && mode === 'deep'
+      ? buildSingleSentenceDeepMessages(sentences[0], params.skipKnownPhrases)
+      : buildBatchAnalysisMessages(sentences, mode, params.skipKnownPhrases);
   const maxTokens = estimateBatchMaxTokens(sentences, mode);
 
   let parsedBatch: {
@@ -1189,6 +1270,7 @@ export async function analyzeSentencesBatchWithAi(params: {
           baseUrl: params.baseUrl,
           apiKey: params.apiKey,
           model: params.model,
+          reasoningEffort: params.reasoningEffort,
           messages,
           temperature: 0.15,
           maxTokens,
@@ -1197,7 +1279,9 @@ export async function analyzeSentencesBatchWithAi(params: {
           fetchImpl: params.fetchImpl
         });
 
-        return parseBatchAnalysisResponse(completion.content, sentences);
+        return parseBatchAnalysisResponse(completion.content, sentences, {
+          extraSupplementMatcher: params.extraSupplementMatcher
+        });
       },
       {
         maxGeneralRetries: sentences.length > 1 ? 0 : 2,
@@ -1259,6 +1343,7 @@ export async function lookupSpanWithAi(params: {
   baseUrl: string;
   apiKey: string;
   model: string;
+  reasoningEffort?: AiReasoningEffort;
   timeoutMs: number;
   fetchImpl?: typeof fetch;
 }): Promise<LivePhraseLookupAiResult> {
@@ -1282,6 +1367,7 @@ Return STRICT JSON ONLY:
         baseUrl: params.baseUrl,
         apiKey: params.apiKey,
         model: params.model,
+        reasoningEffort: params.reasoningEffort,
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt }

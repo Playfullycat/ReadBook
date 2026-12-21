@@ -1,12 +1,24 @@
 import { z } from 'zod';
 
+export const aiReasoningEffortSchema = z.enum([
+  'auto',
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh'
+]);
+
 export const aiSettingsUpdateSchema = z.object({
   baseUrl: z.string().trim().url('请输入有效的 API Base URL (如 https://api.openai.com/v1)'),
   apiKey: z.string().optional(),
   clearApiKey: z.boolean().optional(),
   fastModel: z.string().trim().min(1, '请填写快速/经济模型名称'),
   strongModel: z.string().trim().min(1, '请填写深度/创作模型名称'),
-  timeoutMs: z.number().int().min(5000).max(180000).default(90000),
+  fastReasoningEffort: aiReasoningEffortSchema.optional(),
+  strongReasoningEffort: aiReasoningEffortSchema.optional(),
+  timeoutMs: z.number().int().min(5000).max(300000).default(90000),
   concurrency: z.number().int().min(1).max(8).default(3)
 });
 
@@ -14,7 +26,13 @@ export const aiTestRequestSchema = z.object({
   baseUrl: z.string().trim().url().optional(),
   apiKey: z.string().optional(),
   model: z.string().trim().min(1).optional(),
+  reasoningEffort: aiReasoningEffortSchema.optional(),
   target: z.enum(['fast', 'strong']).default('fast')
+});
+
+export const aiModelsFetchRequestSchema = z.object({
+  baseUrl: z.string().trim().url().optional(),
+  apiKey: z.string().optional()
 });
 
 export const ttsProviderSchema = z.enum(['browser', 'fish_audio', 'openai_compatible', 'custom_http']);
@@ -48,7 +66,9 @@ export const ttsSettingsUpdateSchema = z
     customApiKeyHeader: z.string().trim().max(100).default('Authorization'),
     customHeaders: z.string().max(2000).default(''),
     customBodyTemplate: z.string().max(4000).default(''),
-    fallbackToBrowser: z.boolean().default(true)
+    fallbackToBrowser: z.boolean().default(true),
+    autoPrefetchChapter: z.boolean().default(false),
+    autoPrefetchAfterAiWrite: z.boolean().default(false)
   })
   .superRefine((data, ctx) => {
     if (data.provider === 'openai_compatible' && !data.reuseAiCredentials) {
@@ -99,6 +119,11 @@ export const ttsSpeakRequestSchema = z.object({
   voice: z.string().trim().max(200).optional(),
   accent: ttsAccentSchema.optional(),
   speed: z.number().min(0.5).max(2.0).optional()
+});
+
+export const ttsPrefetchChapterSchema = z.object({
+  bookId: z.string().min(1, '缺少书籍 ID'),
+  chapterIndex: z.number().int().min(0)
 });
 
 export const ttsTestRequestSchema = z.object({
@@ -201,6 +226,11 @@ export const phraseLookupSchema = z.object({
   spanEnd: z.number().int().min(0).optional(),
   preferWordOnly: z.boolean().optional().default(false),
   forceAi: z.boolean().optional().default(false)
+});
+
+export const wordRootLookupSchema = z.object({
+  word: z.string().trim().min(1, '请提供要拆解的英文单词').max(64),
+  sentenceContext: z.string().trim().max(1500).optional()
 });
 
 export const saveUserChunksSchema = z.object({
@@ -307,7 +337,8 @@ export const generateArticleSchema = z.object({
   vocabSize: z.number().int().min(500).max(30000).optional(),
   targetUnknownRatio: z.number().min(1).max(15).optional(),
   includeReviewPhrases: z.boolean().optional(),
-  annotateChunks: z.boolean().optional().default(true)
+  annotateChunks: z.boolean().optional().default(true),
+  autoPrefetchTts: z.boolean().optional()
 });
 
 export const createNovelSchema = z.object({
@@ -322,14 +353,16 @@ export const createNovelSchema = z.object({
   vocabSize: z.number().int().min(500).max(30000).optional(),
   targetUnknownRatio: z.number().min(1).max(15).optional(),
   includeReviewPhrases: z.boolean().optional(),
-  annotateChunks: z.boolean().optional().default(true)
+  annotateChunks: z.boolean().optional().default(true),
+  autoPrefetchTts: z.boolean().optional()
 });
 
 export const continueNovelSchema = z.object({
   directionHint: z.string().trim().max(500).optional().default(''),
   wordsPerChapter: z.number().int().min(200).max(1600).optional(),
   includeReviewPhrases: z.boolean().optional(),
-  annotateChunks: z.boolean().optional().default(true)
+  annotateChunks: z.boolean().optional().default(true),
+  autoPrefetchTts: z.boolean().optional()
 });
 
 export const backupConfigUpdateSchema = z.object({
@@ -418,8 +451,10 @@ export const studioWebImportSchema = z.object({
 
 export type AiSettingsUpdateInput = z.infer<typeof aiSettingsUpdateSchema>;
 export type AiTestRequestInput = z.infer<typeof aiTestRequestSchema>;
+export type AiModelsFetchRequestInput = z.infer<typeof aiModelsFetchRequestSchema>;
 export type TtsSettingsUpdateInput = z.infer<typeof ttsSettingsUpdateSchema>;
 export type TtsSpeakRequestInput = z.infer<typeof ttsSpeakRequestSchema>;
+export type TtsPrefetchChapterInput = z.infer<typeof ttsPrefetchChapterSchema>;
 export type TtsTestRequestInput = z.infer<typeof ttsTestRequestSchema>;
 export type FishVoiceListRequestInput = z.infer<typeof fishVoiceListRequestSchema>;
 export type ReaderSettingsInput = z.infer<typeof readerSettingsSchema>;
@@ -430,6 +465,7 @@ export type ImportTextInput = z.infer<typeof importTextSchema>;
 export type StartPreprocessInput = z.infer<typeof startPreprocessSchema>;
 export type AnalyzeSentenceInput = z.infer<typeof analyzeSentenceSchema>;
 export type PhraseLookupInput = z.infer<typeof phraseLookupSchema>;
+export type WordRootLookupInput = z.infer<typeof wordRootLookupSchema>;
 export type SaveUserChunksInput = z.infer<typeof saveUserChunksSchema>;
 export type SwitchChunkSourceInput = z.infer<typeof switchChunkSourceSchema>;
 export type CritiqueChunksInput = z.infer<typeof critiqueChunksSchema>;

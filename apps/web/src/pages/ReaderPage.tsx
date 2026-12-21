@@ -39,7 +39,8 @@ import {
   Play,
   Pause,
   SkipBack,
-  SkipForward
+  SkipForward,
+  Download
 } from 'lucide-react';
 import { api } from '../lib/api';
 import {
@@ -58,6 +59,8 @@ import { ChunkWorkoutModal } from '../components/ChunkWorkoutModal';
 import { WebAiBridgeModal, type WebAiBridgeTarget } from '../components/WebAiBridgeModal';
 
 type ReadingVisualMode = 'plain' | 'chunks' | 'gloss';
+
+const READER_SPEED_OPTIONS = [0.75, 0.9, 0.95, 1, 1.1, 1.25, 1.5] as const;
 
 function isPunctuationToken(token: string): boolean {
   return /^[\p{P}\p{S}]+$/u.test(token);
@@ -109,6 +112,7 @@ export function ReaderPage() {
   const [tocOpen, setTocOpen] = useState(false);
   const [typoOpen, setTypoOpen] = useState(false);
   const [ppMenuOpen, setPpMenuOpen] = useState(false);
+  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [ppError, setPpError] = useState<string | null>(null);
   const [lastPpMode, setLastPpMode] = useState<ActivePreprocessMode>('standard');
   const [webAiTarget, setWebAiTarget] = useState<WebAiBridgeTarget | null>(null);
@@ -129,6 +133,8 @@ export function ReaderPage() {
   const [warmupError, setWarmupError] = useState<string | null>(null);
 
   const [nextDirectionHint, setNextDirectionHint] = useState('');
+  const [continueAutoTts, setContinueAutoTts] = useState(false);
+  const continueAutoTtsTouchedRef = useRef(false);
   const [continueError, setContinueError] = useState<string | null>(null);
 
   const [currentParagraph, setCurrentParagraph] = useState(0);
@@ -141,6 +147,7 @@ export function ReaderPage() {
   const saveTimerRef = useRef<number | null>(null);
   const readerSaveTimerRef = useRef<number | null>(null);
   const ttsSaveTimerRef = useRef<number | null>(null);
+  const autoPrefetchedRef = useRef<Set<string>>(new Set());
 
   const settingsQuery = useQuery({
     queryKey: ['settings'],
@@ -169,6 +176,40 @@ export function ReaderPage() {
     }
   });
 
+  const savedTts = settingsQuery.data?.tts ?? DEFAULT_TTS_SETTINGS;
+
+  const ttsStatusQuery = useQuery({
+    queryKey: [
+      'tts-chapter-status',
+      bookId,
+      chapterIndex,
+      savedTts.provider,
+      savedTts.fishModel,
+      savedTts.fishVoiceId,
+      savedTts.fishLatency,
+      savedTts.voice,
+      savedTts.accent,
+      savedTts.responseFormat
+    ],
+    queryFn: () => api.getChapterTtsStatus(bookId, chapterIndex),
+    enabled: Boolean(bookId && chapterQuery.data),
+    refetchInterval: (q) => (q.state.data?.activeJob?.status === 'running' ? 1800 : false)
+  });
+
+  const startTtsPrefetchMutation = useMutation({
+    mutationFn: () => api.startChapterTtsPrefetch(bookId, chapterIndex),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['tts-chapter-status', bookId, chapterIndex] });
+    }
+  });
+
+  const cancelTtsPrefetchMutation = useMutation({
+    mutationFn: (jobId: string) => api.cancelTtsPrefetchJob(jobId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['tts-chapter-status', bookId, chapterIndex] });
+    }
+  });
+
   const saveReaderMutation = useMutation({
     mutationFn: api.updateReaderSettings,
     onSuccess: (saved) => {
@@ -182,6 +223,7 @@ export function ReaderPage() {
     mutationFn: api.updateTtsSettings,
     onSuccess: (updated) => {
       queryClient.setQueryData(['settings'], updated);
+      queryClient.invalidateQueries({ queryKey: ['tts-chapter-status', bookId, chapterIndex] });
     }
   });
 
@@ -232,7 +274,8 @@ export function ReaderPage() {
     mutationFn: () =>
       api.continueStudioNovel(bookId, {
         directionHint: nextDirectionHint.trim(),
-        annotateChunks: true
+        annotateChunks: true,
+        autoPrefetchTts: continueAutoTts
       }),
     onSuccess: (res) => {
       setContinueError(null);
@@ -262,6 +305,14 @@ export function ReaderPage() {
       !saveTtsMutation.isPending
     ) {
       setTtsDraft(settingsQuery.data.tts);
+    }
+    if (settingsQuery.data?.tts && !continueAutoTtsTouchedRef.current) {
+      setContinueAutoTts(
+        Boolean(
+          settingsQuery.data.tts.autoPrefetchAfterAiWrite ||
+            settingsQuery.data.tts.autoPrefetchChapter
+        )
+      );
     }
   }, [settingsQuery.data, setTheme, saveReaderMutation.isPending, saveTtsMutation.isPending]);
 
@@ -314,10 +365,40 @@ export function ReaderPage() {
   );
 
   useEffect(() => {
+    const status = ttsStatusQuery.data;
+    if (!savedTts.autoPrefetchChapter) return;
+    if (!status || !status.supported || status.missingSentences <= 0 || status.activeJob) return;
+    if (startTtsPrefetchMutation.isPending) return;
+    const key = [
+      bookId,
+      chapterIndex,
+      savedTts.provider,
+      savedTts.fishVoiceId,
+      savedTts.voice,
+      savedTts.accent
+    ].join(':');
+    if (autoPrefetchedRef.current.has(key)) return;
+    autoPrefetchedRef.current.add(key);
+    startTtsPrefetchMutation.mutate();
+  }, [
+    bookId,
+    chapterIndex,
+    savedTts.autoPrefetchChapter,
+    savedTts.provider,
+    savedTts.fishVoiceId,
+    savedTts.voice,
+    savedTts.accent,
+    ttsStatusQuery.data,
+    startTtsPrefetchMutation.isPending,
+    startTtsPrefetchMutation.mutate
+  ]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       setTypoOpen(false);
       setPpMenuOpen(false);
+      setAudioMenuOpen(false);
       setCustomSelHint(null);
     };
     window.addEventListener('keydown', onKeyDown);
@@ -380,6 +461,7 @@ export function ReaderPage() {
     setWarmupBannerDismissed(false);
     setWarmupError(null);
     setPpError(null);
+    setAudioMenuOpen(false);
     setRestoredNotice(null);
     tts.stop();
 
@@ -658,6 +740,7 @@ export function ReaderPage() {
     e.stopPropagation();
     setTypoOpen(false);
     setPpMenuOpen(false);
+    setAudioMenuOpen(false);
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed && sel.toString().trim().length > 1) {
       return;
@@ -819,6 +902,7 @@ export function ReaderPage() {
         setCustomSelHint(null);
         setTypoOpen(false);
         setPpMenuOpen(false);
+        setAudioMenuOpen(false);
       }}
     >
       <header
@@ -935,6 +1019,246 @@ export function ReaderPage() {
               <span className="hidden sm:inline">{isReadingAloud ? '停止朗读' : '朗读'}</span>
             </button>
 
+            <div className="relative">
+              {(() => {
+                const ttsStatus = ttsStatusQuery.data;
+                const prefetchJob = ttsStatus?.activeJob ?? null;
+                const isPrefetchRunning = prefetchJob?.status === 'running';
+                const isAudioReady = Boolean(
+                  ttsStatus?.supported &&
+                    ttsStatus.totalSentences > 0 &&
+                    ttsStatus.missingSentences === 0
+                );
+                const progressPct =
+                  prefetchJob && prefetchJob.totalSentences > 0
+                    ? Math.min(
+                        100,
+                        Math.round((prefetchJob.completedSentences / prefetchJob.totalSentences) * 100)
+                      )
+                    : 0;
+                const prefetchError =
+                  (prefetchJob?.status === 'failed' && prefetchJob.errorMessage) ||
+                  (startTtsPrefetchMutation.isError
+                    ? startTtsPrefetchMutation.error instanceof Error
+                      ? startTtsPrefetchMutation.error.message
+                      : '启动章节音频预合成失败'
+                    : null);
+
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAudioMenuOpen((v) => !v);
+                        setPpMenuOpen(false);
+                        setTypoOpen(false);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+                      style={
+                        isPrefetchRunning || isAudioReady || audioMenuOpen
+                          ? {
+                              borderColor: 'var(--accent-primary)',
+                              backgroundColor: 'var(--accent-soft)',
+                              color: 'var(--accent-primary)'
+                            }
+                          : {
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-surface)',
+                              color: ttsStatus && !ttsStatus.supported ? 'var(--text-muted)' : 'var(--text-primary)'
+                            }
+                      }
+                      title={
+                        isPrefetchRunning
+                          ? `正在预合成整章音频 (${prefetchJob.completedSentences}/${prefetchJob.totalSentences})`
+                          : isAudioReady
+                            ? '本章音频已全部就绪'
+                            : ttsStatus?.supported
+                              ? `本章音频已缓存 ${ttsStatus.cachedSentences}/${ttsStatus.totalSentences}`
+                              : ttsStatus?.reason || '章节音频预合成'
+                      }
+                    >
+                      {isPrefetchRunning ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>
+                            {prefetchJob.completedSentences}/{prefetchJob.totalSentences}
+                          </span>
+                        </>
+                      ) : isAudioReady ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span className="hidden lg:inline">已就绪</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-3.5 h-3.5" />
+                          {ttsStatus?.supported && (
+                            <span className="hidden lg:inline">
+                              音频 {ttsStatus.cachedSentences}/{ttsStatus.totalSentences}
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </button>
+
+                    {audioMenuOpen && (
+                      <div
+                        className="surface-card rounded-2xl p-4 w-72 shadow-xl absolute right-0 top-11 z-40 space-y-3"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold">本章音频预合成</span>
+                          <button
+                            type="button"
+                            onClick={() => setAudioMenuOpen(false)}
+                            className="p-1 text-muted hover:text-primary cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <div
+                          className="rounded-xl p-2.5 border flex items-center justify-between gap-2 text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-subtle)'
+                          }}
+                        >
+                          <span className="text-secondary truncate">
+                            {describeTtsProvider(ttsDraft)} · {describeTtsVoice(ttsDraft)}
+                          </span>
+                          {ttsStatus?.supported && (
+                            <span
+                              className="inline-flex items-center gap-1 font-semibold shrink-0"
+                              style={{ color: 'var(--accent-primary)' }}
+                            >
+                              {isAudioReady ? (
+                                <>
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  <span>已就绪</span>
+                                </>
+                              ) : (
+                                <span>
+                                  音频 {ttsStatus.cachedSentences}/{ttsStatus.totalSentences}
+                                </span>
+                              )}
+                            </span>
+                          )}
+                        </div>
+
+                        {ttsStatusQuery.isLoading ? (
+                          <div className="flex items-center gap-2 text-xs text-secondary py-1">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>正在检查本章音频缓存...</span>
+                          </div>
+                        ) : isPrefetchRunning && prefetchJob ? (
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-medium text-primary">
+                                合成中 {prefetchJob.completedSentences}/{prefetchJob.totalSentences}
+                              </span>
+                              <span className="text-[11px] text-muted">{progressPct}%</span>
+                            </div>
+                            <div
+                              className="h-1.5 rounded-full overflow-hidden"
+                              style={{ backgroundColor: 'var(--bg-subtle)' }}
+                            >
+                              <div
+                                className="h-full rounded-full transition-all duration-300"
+                                style={{
+                                  width: `${progressPct}%`,
+                                  backgroundColor: 'var(--accent-primary)'
+                                }}
+                              />
+                            </div>
+                            {prefetchJob.failedSentences > 0 && (
+                              <div className="text-[11px] text-[color:var(--tone-warn)]">
+                                已有 {prefetchJob.failedSentences} 句合成失败
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              disabled={cancelTtsPrefetchMutation.isPending}
+                              onClick={() => cancelTtsPrefetchMutation.mutate(prefetchJob.id)}
+                              className="btn-secondary w-full py-1.5 text-xs"
+                            >
+                              {cancelTtsPrefetchMutation.isPending ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <X className="w-3.5 h-3.5" />
+                              )}
+                              <span>取消</span>
+                            </button>
+                          </div>
+                        ) : ttsStatus && !ttsStatus.supported ? (
+                          <div className="space-y-2">
+                            <button
+                              type="button"
+                              disabled
+                              className="btn-secondary w-full py-1.5 text-xs"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>预合成整章音频</span>
+                            </button>
+                            <p className="text-[11px] text-muted leading-relaxed m-0">
+                              {ttsStatus.reason || '当前朗读引擎不支持后台预合成。'}
+                            </p>
+                            <Link
+                              to="/settings"
+                              onClick={() => setAudioMenuOpen(false)}
+                              className="inline-block text-[11px] font-medium no-underline hover:underline"
+                              style={{ color: 'var(--accent-primary)' }}
+                            >
+                              前往系统设置切换在线 TTS →
+                            </Link>
+                          </div>
+                        ) : isAudioReady ? (
+                          <div
+                            className="rounded-xl p-2.5 text-xs flex items-center gap-2"
+                            style={{
+                              backgroundColor: 'var(--accent-soft)',
+                              color: 'var(--accent-primary)'
+                            }}
+                          >
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span>
+                              本章 {ttsStatus?.totalSentences ?? 0} 句音频已全部缓存，点击「朗读」即刻秒播。
+                            </span>
+                          </div>
+                        ) : ttsStatus && ttsStatus.missingSentences > 0 ? (
+                          <div className="space-y-2">
+                            <p className="text-[11px] text-muted leading-relaxed m-0">
+                              按 1.0x 语速一次性后台预合成整章，播放时本地实时变速不重复计费。
+                            </p>
+                            <button
+                              type="button"
+                              disabled={startTtsPrefetchMutation.isPending}
+                              onClick={() => startTtsPrefetchMutation.mutate()}
+                              className="btn-primary w-full py-1.5 text-xs"
+                            >
+                              {startTtsPrefetchMutation.isPending ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Download className="w-3.5 h-3.5" />
+                              )}
+                              <span>预合成整章音频（待合成 {ttsStatus.missingSentences} 句）</span>
+                            </button>
+                          </div>
+                        ) : null}
+
+                        {prefetchError && (
+                          <div className="text-[11px] text-red-600 bg-red-500/10 border border-red-500/20 rounded-xl p-2.5 flex items-start gap-1.5">
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span className="leading-snug break-words">{prefetchError}</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+
             <button
               type="button"
               onClick={() => {
@@ -977,6 +1301,7 @@ export function ReaderPage() {
                   onClick={() => {
                     setPpMenuOpen((v) => !v);
                     setTypoOpen(false);
+                    setAudioMenuOpen(false);
                   }}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
                   style={{
@@ -1096,6 +1421,7 @@ export function ReaderPage() {
                 onClick={() => {
                   setTypoOpen((v) => !v);
                   setPpMenuOpen(false);
+                  setAudioMenuOpen(false);
                 }}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
                 style={{
@@ -1832,7 +2158,8 @@ export function ReaderPage() {
                           bookId,
                           params: {
                             directionHint: nextDirectionHint.trim(),
-                            annotateChunks: true
+                            annotateChunks: true,
+                            autoPrefetchTts: continueAutoTts
                           }
                         },
                         onCompleted: (res) => {
@@ -1853,6 +2180,24 @@ export function ReaderPage() {
                   </button>
                 </div>
               </div>
+
+              <label className="inline-flex items-center gap-2 text-xs text-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={continueAutoTts}
+                  onChange={(e) => {
+                    continueAutoTtsTouchedRef.current = true;
+                    setContinueAutoTts(e.target.checked);
+                  }}
+                  className="accent-teal-700 w-3.5 h-3.5 cursor-pointer"
+                />
+                <span>
+                  续写完自动后台预合成新章 TTS 音频
+                  {savedTts.provider === 'browser' && (
+                    <span className="text-[11px] text-muted ml-1">（需在线 TTS 引擎）</span>
+                  )}
+                </span>
+              </label>
 
               {continueError && <div className="text-xs text-red-600">{continueError}</div>}
             </section>
@@ -1931,8 +2276,6 @@ export function ReaderPage() {
           }}
           bookId={bookId}
           chapterId={chapter.id}
-          chapterGlossary={chapterQuery.data?.glossary}
-          hasAiKey={Boolean(settingsQuery.data?.ai.hasApiKey)}
           onSpeak={speakText}
           onClose={() => setLookupTarget(null)}
           onOpenSentenceDrawer={(sent) => setDrawerSentenceId(sent.id)}
@@ -2034,11 +2377,7 @@ export function ReaderPage() {
 
             <select
               aria-label="朗读语速"
-              value={
-                [0.75, 0.9, 0.95, 1, 1.1, 1.25, 1.5].includes(Number(ttsDraft.speed.toFixed(2)))
-                  ? Number(ttsDraft.speed.toFixed(2))
-                  : Number(ttsDraft.speed.toFixed(2))
-              }
+              value={Number(ttsDraft.speed.toFixed(2))}
               onChange={(e) => {
                 const nextSpeed = Number(e.target.value);
                 if (Number.isFinite(nextSpeed) && nextSpeed >= 0.5) {
@@ -2051,12 +2390,14 @@ export function ReaderPage() {
                 backgroundColor: 'var(--bg-canvas)',
                 color: 'var(--text-primary)'
               }}
-              title="语速（从下一句生效）"
+              title="语速（实时生效）"
             >
-              {![0.75, 0.9, 0.95, 1, 1.1, 1.25, 1.5].includes(Number(ttsDraft.speed.toFixed(2))) && (
+              {!READER_SPEED_OPTIONS.includes(
+                Number(ttsDraft.speed.toFixed(2)) as (typeof READER_SPEED_OPTIONS)[number]
+              ) && (
                 <option value={Number(ttsDraft.speed.toFixed(2))}>{ttsDraft.speed.toFixed(2)}x</option>
               )}
-              {[0.75, 0.9, 0.95, 1, 1.1, 1.25, 1.5].map((sp) => (
+              {READER_SPEED_OPTIONS.map((sp) => (
                 <option key={sp} value={sp}>
                   {sp}x
                 </option>

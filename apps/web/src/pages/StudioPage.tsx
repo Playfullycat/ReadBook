@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -78,6 +78,8 @@ export function StudioPage() {
 
   const [profile, setProfile] = useState<VocabProfile>(DEFAULT_VOCAB_PROFILE);
   const [annotateChunks, setAnnotateChunks] = useState(true);
+  const [autoPrefetchTts, setAutoPrefetchTts] = useState(false);
+  const autoPrefetchTouchedRef = useRef(false);
 
   const [topic, setTopic] = useState('');
   const [articleStyle, setArticleStyle] = useState<ArticleStyle>('story');
@@ -114,7 +116,17 @@ export function StudioPage() {
     if (settingsQuery.data?.vocabProfile) {
       setProfile(settingsQuery.data.vocabProfile);
     }
+    if (settingsQuery.data?.tts && !autoPrefetchTouchedRef.current) {
+      setAutoPrefetchTts(
+        Boolean(
+          settingsQuery.data.tts.autoPrefetchAfterAiWrite ||
+            settingsQuery.data.tts.autoPrefetchChapter
+        )
+      );
+    }
   }, [settingsQuery.data]);
+
+  const isBrowserTts = (settingsQuery.data?.tts.provider ?? 'browser') === 'browser';
 
   const saveProfileMutation = useMutation({
     mutationFn: api.updateVocabProfile,
@@ -128,13 +140,16 @@ export function StudioPage() {
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['studio-creations'] });
       queryClient.invalidateQueries({ queryKey: ['books'] });
+      queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] });
       const phraseNote =
         res.usedReviewPhrases.length > 0
           ? `（已融入复习词组：${res.usedReviewPhrases.join('、')}）`
           : '';
+      const chunkNote = res.annotationQueued ? '（后台正在切分意群，可直接先开读）' : '';
+      const ttsNote = res.ttsPrefetchStarted ? '（后台正在预合成整章 TTS 语音）' : '';
       setFeedback({
         type: 'ok',
-        text: `已生成《${res.book.title}》（${res.book.wordCount} 词）${phraseNote}`,
+        text: `已生成《${res.book.title}》（${res.book.wordCount} 词）${phraseNote}${chunkNote}${ttsNote}`,
         bookId: res.book.id,
         chapterIndex: 0
       });
@@ -176,9 +191,12 @@ export function StudioPage() {
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['studio-creations'] });
       queryClient.invalidateQueries({ queryKey: ['books'] });
+      queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] });
+      const chunkNote = res.annotationQueued ? '（后台正在切分第 1 章意群，可直接先开读）' : '';
+      const ttsNote = res.ttsPrefetchStarted ? '（后台正在预合成第 1 章 TTS 语音）' : '';
       setFeedback({
         type: 'ok',
-        text: `连载小说《${res.book.title}》第 1 章及 Story Bible 已创建完成！`,
+        text: `连载小说《${res.book.title}》第 1 章及 Story Bible 已创建完成！${chunkNote}${ttsNote}`,
         bookId: res.book.id,
         chapterIndex: 0
       });
@@ -197,7 +215,8 @@ export function StudioPage() {
     mutationFn: ({ bookId, directionHint }: { bookId: string; directionHint: string }) =>
       api.continueStudioNovel(bookId, {
         directionHint,
-        annotateChunks
+        annotateChunks,
+        autoPrefetchTts
       }),
     onMutate: ({ bookId }) => {
       setContinuingBookId(bookId);
@@ -208,13 +227,16 @@ export function StudioPage() {
       queryClient.invalidateQueries({ queryKey: ['studio-creations'] });
       queryClient.invalidateQueries({ queryKey: ['books'] });
       queryClient.invalidateQueries({ queryKey: ['book', res.book.id] });
+      queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] });
       setDirectionHints((prev) => ({ ...prev, [res.book.id]: '' }));
+      const chunkNote = res.annotationQueued ? '（后台正在切分意群，可直接先开读）' : '';
+      const ttsNote = res.ttsPrefetchStarted ? '（后台正在预合成整章 TTS 语音）' : '';
       setFeedback({
         type: 'ok',
         text:
           res.newChapterIndex === 0
-            ? `《${res.book.title}》第 1 章已创作完成！`
-            : `《${res.book.title}》已续写至第 ${res.newChapterIndex + 1} 章！`,
+            ? `《${res.book.title}》第 1 章已创作完成！${chunkNote}${ttsNote}`
+            : `《${res.book.title}》已续写至第 ${res.newChapterIndex + 1} 章！${chunkNote}${ttsNote}`,
         bookId: res.book.id,
         chapterIndex: res.newChapterIndex
       });
@@ -244,7 +266,8 @@ export function StudioPage() {
     vocabSize: profile.vocabSize,
     targetUnknownRatio: profile.targetUnknownRatio,
     includeReviewPhrases: profile.includeReviewPhrases,
-    annotateChunks
+    annotateChunks,
+    autoPrefetchTts
   });
 
   const handleWebStudioCompleted = (res: StudioWebImportResponse) => {
@@ -259,12 +282,13 @@ export function StudioPage() {
     const importedChapter = res.book.chapters[res.chapterIndex];
     const preprocessedNote =
       importedChapter?.analysisStatus === 'done' ? '（已完成意群、词组与译文预处理）' : '';
+    const ttsNote = res.ttsPrefetchStarted ? '（后台正在预合成整章 TTS 语音）' : '';
 
     if (res.kind === 'article') {
       setTopic('');
       setFeedback({
         type: 'ok',
-        text: `已导入《${res.book.title}》（${res.book.wordCount} 词）${preprocessedNote}${phraseNote}`,
+        text: `已导入《${res.book.title}》（${res.book.wordCount} 词）${preprocessedNote}${phraseNote}${ttsNote}`,
         bookId: res.book.id,
         chapterIndex: res.chapterIndex
       });
@@ -283,7 +307,7 @@ export function StudioPage() {
       setNovelPremise('');
       setFeedback({
         type: 'ok',
-        text: `连载小说《${res.book.title}》第 1 章及 Story Bible 已导入完成！${preprocessedNote}${phraseNote}`,
+        text: `连载小说《${res.book.title}》第 1 章及 Story Bible 已导入完成！${preprocessedNote}${phraseNote}${ttsNote}`,
         bookId: res.book.id,
         chapterIndex: res.chapterIndex
       });
@@ -293,8 +317,8 @@ export function StudioPage() {
         type: 'ok',
         text:
           res.chapterIndex === 0
-            ? `《${res.book.title}》第 1 章已导入完成！${preprocessedNote}${phraseNote}`
-            : `《${res.book.title}》已续写至第 ${res.chapterIndex + 1} 章！${preprocessedNote}${phraseNote}`,
+            ? `《${res.book.title}》第 1 章已导入完成！${preprocessedNote}${phraseNote}${ttsNote}`
+            : `《${res.book.title}》已续写至第 ${res.chapterIndex + 1} 章！${preprocessedNote}${phraseNote}${ttsNote}`,
         bookId: res.book.id,
         chapterIndex: res.chapterIndex
       });
@@ -312,7 +336,8 @@ export function StudioPage() {
         bookId,
         params: {
           directionHint,
-          annotateChunks
+          annotateChunks,
+          autoPrefetchTts
         }
       },
       onCompleted: handleWebStudioCompleted
@@ -463,7 +488,8 @@ export function StudioPage() {
                 vocabSize: profile.vocabSize,
                 targetUnknownRatio: profile.targetUnknownRatio,
                 includeReviewPhrases: profile.includeReviewPhrases,
-                annotateChunks
+                annotateChunks,
+                autoPrefetchTts
               });
             }}
             className="space-y-5"
@@ -541,15 +567,37 @@ export function StudioPage() {
                 ))}
               </div>
 
-              <label className="inline-flex items-center gap-2 text-xs text-primary cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={annotateChunks}
-                  onChange={(e) => setAnnotateChunks(e.target.checked)}
-                  className="accent-teal-700 w-4 h-4 cursor-pointer"
-                />
-                <span>生成后自动完成意群切分与词组标注（入库即秒开）</span>
-              </label>
+              <div className="flex flex-col gap-2">
+                <label className="inline-flex items-center gap-2 text-xs text-primary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={annotateChunks}
+                    onChange={(e) => setAnnotateChunks(e.target.checked)}
+                    className="accent-teal-700 w-4 h-4 cursor-pointer"
+                  />
+                  <span>生成后自动完成意群切分与词组标注（入库即秒开）</span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 text-xs text-primary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoPrefetchTts}
+                    onChange={(e) => {
+                      autoPrefetchTouchedRef.current = true;
+                      setAutoPrefetchTts(e.target.checked);
+                    }}
+                    className="accent-teal-700 w-4 h-4 cursor-pointer"
+                  />
+                  <span>
+                    写完后自动后台预合成整章 TTS 音频
+                    {isBrowserTts && (
+                      <span className="text-[11px] text-muted ml-1">
+                        （当前为浏览器语音，需在设置中选用在线引擎生效）
+                      </span>
+                    )}
+                  </span>
+                </label>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
@@ -588,7 +636,8 @@ export function StudioPage() {
                         vocabSize: profile.vocabSize,
                         targetUnknownRatio: profile.targetUnknownRatio,
                         includeReviewPhrases: profile.includeReviewPhrases,
-                        annotateChunks
+                        annotateChunks,
+                        autoPrefetchTts
                       }
                     },
                     onCompleted: handleWebStudioCompleted
@@ -729,15 +778,37 @@ export function StudioPage() {
               />
             </div>
 
-            <label className="inline-flex items-center gap-2 text-xs text-primary cursor-pointer">
-              <input
-                type="checkbox"
-                checked={annotateChunks}
-                onChange={(e) => setAnnotateChunks(e.target.checked)}
-                className="accent-teal-700 w-4 h-4 cursor-pointer"
-              />
-              <span>写作章节时自动完成 3–7 词意群切分、词组、译文与语法预处理（生成即秒开）</span>
-            </label>
+            <div className="flex flex-col gap-2">
+              <label className="inline-flex items-center gap-2 text-xs text-primary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={annotateChunks}
+                  onChange={(e) => setAnnotateChunks(e.target.checked)}
+                  className="accent-teal-700 w-4 h-4 cursor-pointer"
+                />
+                <span>写作章节时自动完成 3–7 词意群切分、词组、译文与语法预处理（生成即秒开）</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 text-xs text-primary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoPrefetchTts}
+                  onChange={(e) => {
+                    autoPrefetchTouchedRef.current = true;
+                    setAutoPrefetchTts(e.target.checked);
+                  }}
+                  className="accent-teal-700 w-4 h-4 cursor-pointer"
+                />
+                <span>
+                  写完章节后自动后台预合成整章 TTS 音频
+                  {isBrowserTts && (
+                    <span className="text-[11px] text-muted ml-1">
+                      （当前为浏览器语音，需在设置中选用在线引擎生效）
+                    </span>
+                  )}
+                </span>
+              </label>
+            </div>
 
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center gap-2.5">

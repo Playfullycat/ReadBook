@@ -32,6 +32,18 @@
   --tone-warn: #b45309;
   --tone-ok: #0f766e;
   --tone-great: #059669;
+  --syntax-core-bg: rgba(15, 118, 110, 0.12);
+  --syntax-core-badge: #0f766e;
+  --syntax-core-badge-text: #ffffff;
+  --syntax-mod-bg: rgba(217, 119, 6, 0.14);
+  --syntax-mod-badge: #b45309;
+  --syntax-mod-badge-text: #ffffff;
+  --syntax-clause-bg: rgba(79, 70, 229, 0.11);
+  --syntax-clause-badge: #4f46e5;
+  --syntax-clause-badge-text: #ffffff;
+  --syntax-neutral-bg: rgba(92, 83, 71, 0.1);
+  --syntax-neutral-badge: #6b6154;
+  --syntax-neutral-badge-text: #ffffff;
 }
 
 [data-theme="light"] {
@@ -56,6 +68,18 @@
   --tone-warn: #b45309;
   --tone-ok: #0f766e;
   --tone-great: #059669;
+  --syntax-core-bg: rgba(15, 118, 110, 0.12);
+  --syntax-core-badge: #0f766e;
+  --syntax-core-badge-text: #ffffff;
+  --syntax-mod-bg: rgba(217, 119, 6, 0.14);
+  --syntax-mod-badge: #b45309;
+  --syntax-mod-badge-text: #ffffff;
+  --syntax-clause-bg: rgba(79, 70, 229, 0.11);
+  --syntax-clause-badge: #4f46e5;
+  --syntax-clause-badge-text: #ffffff;
+  --syntax-neutral-bg: rgba(71, 85, 105, 0.1);
+  --syntax-neutral-badge: #64748b;
+  --syntax-neutral-badge-text: #ffffff;
 }
 
 [data-theme="dark"] {
@@ -80,6 +104,18 @@
   --tone-warn: #fbbf24;
   --tone-ok: #2dd4bf;
   --tone-great: #34d399;
+  --syntax-core-bg: #1d3c34;
+  --syntax-core-badge: #34a885;
+  --syntax-core-badge-text: #ffffff;
+  --syntax-mod-bg: #3b2f21;
+  --syntax-mod-badge: #d99b43;
+  --syntax-mod-badge-text: #1c140a;
+  --syntax-clause-bg: #252c44;
+  --syntax-clause-badge: #6d83f2;
+  --syntax-clause-badge-text: #ffffff;
+  --syntax-neutral-bg: #2b2722;
+  --syntax-neutral-badge: #78716c;
+  --syntax-neutral-badge-text: #ffffff;
 }
 
 /* Theme-aware replacements for utility classes that assume a light background */
@@ -220,5 +256,14 @@ body {
   .btn-secondary:disabled {
     opacity: 0.55;
     cursor: not-allowed;
+  }
+
+  .syntax-chunk-inline {
+    display: inline;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+    padding: 0.24rem 0.5rem;
+    border-radius: 0.5rem;
+    transition: filter 120ms ease, box-shadow 120ms ease;
   }
 }

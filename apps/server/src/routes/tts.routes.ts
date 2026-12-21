@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import {
   fishVoiceListRequestSchema,
+  ttsPrefetchChapterSchema,
   ttsSpeakRequestSchema,
   ttsTestRequestSchema
 } from '@readbook/shared';
@@ -66,6 +67,60 @@ export function createTtsRoutes(ttsService: TtsService): Hono {
 
   app.delete('/cache', (c) => {
     return c.json(ttsService.clearCache());
+  });
+
+  app.get('/chapter-status', (c) => {
+    const bookId = c.req.query('bookId')?.trim() ?? '';
+    const rawChapterIndex = c.req.query('chapterIndex')?.trim();
+    if (!bookId || !rawChapterIndex || !/^\d+$/.test(rawChapterIndex)) {
+      return c.json({ error: '缺少有效的 bookId 或 chapterIndex 参数' }, 400);
+    }
+    const parsed = ttsPrefetchChapterSchema.safeParse({
+      bookId,
+      chapterIndex: Number(rawChapterIndex)
+    });
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message || '章节状态参数无效' }, 400);
+    }
+
+    try {
+      return c.json(ttsService.getChapterTtsStatus(parsed.data.bookId, parsed.data.chapterIndex));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '获取章节语音缓存状态失败';
+      return c.json({ error: message }, message.includes('不存在') ? 404 : 400);
+    }
+  });
+
+  app.post('/prefetch-chapter', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = ttsPrefetchChapterSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message || '章节预合成参数无效' }, 400);
+    }
+
+    try {
+      const job = ttsService.startChapterPrefetch(parsed.data.bookId, parsed.data.chapterIndex);
+      return c.json({ job });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '启动章节语音预合成失败';
+      return c.json({ error: message }, message.includes('不存在') ? 404 : 400);
+    }
+  });
+
+  app.get('/prefetch-jobs/:jobId', (c) => {
+    const job = ttsService.getPrefetchJob(c.req.param('jobId'));
+    if (!job) {
+      return c.json({ error: '预合成任务不存在' }, 404);
+    }
+    return c.json({ job });
+  });
+
+  app.post('/prefetch-jobs/:jobId/cancel', (c) => {
+    const job = ttsService.cancelPrefetchJob(c.req.param('jobId'));
+    if (!job) {
+      return c.json({ error: '预合成任务不存在' }, 404);
+    }
+    return c.json({ job });
   });
 
   return app;

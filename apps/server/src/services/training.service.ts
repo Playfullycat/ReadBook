@@ -193,6 +193,7 @@ export class TrainingService {
           baseUrl: ai.baseUrl,
           apiKey: ai.apiKey,
           model: ai.fastModel,
+          reasoningEffort: ai.fastReasoningEffort,
           timeoutMs: Math.min(ai.timeoutMs, 25000),
           fetchImpl: this.fetchImpl
         });
@@ -343,6 +344,7 @@ Return STRICT JSON ONLY:
       baseUrl: ai.baseUrl,
       apiKey: ai.apiKey,
       model: ai.fastModel,
+      reasoningEffort: ai.fastReasoningEffort,
       messages: [
         { role: 'system', content: systemPrompt },
         {
