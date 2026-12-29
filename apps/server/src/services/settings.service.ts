@@ -26,6 +26,7 @@ import {
   verifyPassword,
   verifyPasswordAsync
 } from '../lib/crypto.js';
+import { isSameUrlOrigin } from '../lib/url-guard.js';
 
 export interface AiRuntimeConfig {
   baseUrl: string;
@@ -226,8 +227,9 @@ export class SettingsService {
 
   updateAiSettings(input: AiSettingsUpdateInput): AppSettingsPublic {
     const prev = this.getAiRuntimeConfig();
+    const nextBaseUrl = input.baseUrl.trim();
     const stored: StoredAiConfig = {
-      baseUrl: input.baseUrl.trim(),
+      baseUrl: nextBaseUrl,
       fastModel: input.fastModel.trim(),
       strongModel: input.strongModel.trim(),
       fastReasoningEffort: input.fastReasoningEffort ?? prev.fastReasoningEffort ?? 'auto',
@@ -237,10 +239,14 @@ export class SettingsService {
     };
     this.setRaw('ai.config', JSON.stringify(stored), false);
 
-    if (input.clearApiKey) {
+    const hasNewApiKey = typeof input.apiKey === 'string' && input.apiKey.trim().length > 0;
+    const originChanged =
+      prev.baseUrl.trim().length > 0 && (!nextBaseUrl || !isSameUrlOrigin(nextBaseUrl, prev.baseUrl));
+
+    if (input.clearApiKey || (originChanged && !hasNewApiKey)) {
       this.deleteRaw('ai.apiKey');
-    } else if (typeof input.apiKey === 'string' && input.apiKey.trim().length > 0) {
-      this.setRaw('ai.apiKey', input.apiKey.trim(), true);
+    } else if (hasNewApiKey) {
+      this.setRaw('ai.apiKey', input.apiKey!.trim(), true);
     }
 
     return this.getPublicSettings();
@@ -248,14 +254,19 @@ export class SettingsService {
 
   getTtsRuntimeConfig(): TtsRuntimeConfig {
     const base = this.getJson<StoredTtsConfig>('tts.config', DEFAULT_TTS_CONFIG);
+    const encryptedHeaders = this.getSecret('tts.customHeaders');
     return {
       ...base,
+      customHeaders: encryptedHeaders || base.customHeaders || '',
       apiKey: this.getSecret('tts.apiKey'),
       fishApiKey: this.getSecret('tts.fishApiKey')
     };
   }
 
   updateTtsSettings(input: TtsSettingsUpdateInput): AppSettingsPublic {
+    const prev = this.getTtsRuntimeConfig();
+    const nextBaseUrl = input.baseUrl.trim();
+    const nextCustomHeaders = input.customHeaders.trim();
     const stored: StoredTtsConfig = {
       provider: input.provider,
       accent: input.accent,
@@ -266,7 +277,7 @@ export class SettingsService {
       fishVoiceId: input.fishVoiceId.trim(),
       fishVoiceLabel: input.fishVoiceLabel.trim(),
       fishLatency: input.fishLatency,
-      baseUrl: input.baseUrl.trim(),
+      baseUrl: nextBaseUrl,
       reuseAiCredentials: input.reuseAiCredentials,
       model: input.model.trim(),
       voice: input.voice.trim(),
@@ -274,7 +285,7 @@ export class SettingsService {
       instructions: input.instructions.trim(),
       customMethod: input.customMethod,
       customApiKeyHeader: input.customApiKeyHeader.trim(),
-      customHeaders: input.customHeaders.trim(),
+      customHeaders: '',
       customBodyTemplate: input.customBodyTemplate.trim(),
       fallbackToBrowser: input.fallbackToBrowser,
       autoPrefetchChapter: input.autoPrefetchChapter,
@@ -282,10 +293,20 @@ export class SettingsService {
     };
     this.setRaw('tts.config', JSON.stringify(stored), false);
 
-    if (input.clearApiKey) {
+    if (nextCustomHeaders.length > 0) {
+      this.setRaw('tts.customHeaders', nextCustomHeaders, true);
+    } else {
+      this.deleteRaw('tts.customHeaders');
+    }
+
+    const hasNewApiKey = typeof input.apiKey === 'string' && input.apiKey.trim().length > 0;
+    const originChanged =
+      prev.baseUrl.trim().length > 0 && (!nextBaseUrl || !isSameUrlOrigin(nextBaseUrl, prev.baseUrl));
+
+    if (input.clearApiKey || (originChanged && !hasNewApiKey)) {
       this.deleteRaw('tts.apiKey');
-    } else if (typeof input.apiKey === 'string' && input.apiKey.trim().length > 0) {
-      this.setRaw('tts.apiKey', input.apiKey.trim(), true);
+    } else if (hasNewApiKey) {
+      this.setRaw('tts.apiKey', input.apiKey!.trim(), true);
     }
 
     if (input.clearFishApiKey) {

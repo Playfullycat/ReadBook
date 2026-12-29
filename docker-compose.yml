@@ -25,7 +25,7 @@ services:
       # 选填：公网部署建议设置单用户访问密码（留空也可后续在网页「系统设置」内设置）
       AUTH_PASSWORD: "${AUTH_PASSWORD:-}"
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 8787) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3

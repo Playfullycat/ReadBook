@@ -209,7 +209,10 @@ export class AnalysisService {
     return this.getSentenceRecord(sentenceId);
   }
 
-  recomputeChapterAndBookStatus(chapterId: string): {
+  recomputeChapterAndBookStatus(
+    chapterId: string,
+    options?: { skipBookStatus?: boolean }
+  ): {
     bookId: string;
     chapterIndex: number;
     chapterStatus: string;
@@ -252,30 +255,32 @@ export class AnalysisService {
       )
       .run(chapterStatus, analysisLevel, chapterId);
 
-    const bookStats = this.dbCtx.db
-      .prepare(
-        `SELECT
-           COUNT(*) AS total_ch,
-           SUM(CASE WHEN analysis_status = 'done' THEN 1 ELSE 0 END) AS done_ch,
-           SUM(CASE WHEN analysis_status IN ('partial', 'done') THEN 1 ELSE 0 END) AS touched_ch
-         FROM chapters
-         WHERE book_id = ?`
-      )
-      .get(chapter.book_id) as { total_ch: number; done_ch: number; touched_ch: number };
+    if (!options?.skipBookStatus) {
+      const bookStats = this.dbCtx.db
+        .prepare(
+          `SELECT
+             COUNT(*) AS total_ch,
+             SUM(CASE WHEN analysis_status = 'done' THEN 1 ELSE 0 END) AS done_ch,
+             SUM(CASE WHEN analysis_status IN ('partial', 'done') THEN 1 ELSE 0 END) AS touched_ch
+           FROM chapters
+           WHERE book_id = ?`
+        )
+        .get(chapter.book_id) as { total_ch: number; done_ch: number; touched_ch: number };
 
-    const totalCh = Number(bookStats.total_ch);
-    const doneCh = Number(bookStats.done_ch);
-    const touchedCh = Number(bookStats.touched_ch);
-    const bookStatus =
-      touchedCh === 0 ? 'none' : doneCh >= totalCh && totalCh > 0 ? 'done' : 'partial';
+      const totalCh = Number(bookStats.total_ch);
+      const doneCh = Number(bookStats.done_ch);
+      const touchedCh = Number(bookStats.touched_ch);
+      const bookStatus =
+        touchedCh === 0 ? 'none' : doneCh >= totalCh && totalCh > 0 ? 'done' : 'partial';
 
-    this.dbCtx.db
-      .prepare(
-        `UPDATE books
-         SET preprocess_status = ?, updated_at = datetime('now')
-         WHERE id = ?`
-      )
-      .run(bookStatus, chapter.book_id);
+      this.dbCtx.db
+        .prepare(
+          `UPDATE books
+           SET preprocess_status = ?, updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .run(bookStatus, chapter.book_id);
+    }
 
     return {
       bookId: chapter.book_id,
@@ -504,25 +509,74 @@ export class AnalysisService {
     if (!forceAi) {
       const cached = this.getPhraseCache(normalizedKey, contextHash);
       if (cached) {
-        const phonetic =
-          cached.phonetic ||
-          (isSingleToken ? lookupOfflineWord(cached.lemma || targetText)?.phonetic : undefined);
-        const rootFields =
-          cached.matchedType === 'word'
-            ? this.resolveWordRootsForLookup(cached.lemma || targetText, targetText, aiReady)
-            : {};
-        return {
-          ...cached,
-          ...rootFields,
-          phonetic: phonetic || undefined,
-          sentenceId: sentence.id,
-          canEnhanceWithAi: false,
-          chunk: findChunk(spanStart),
-          sentenceTranslation: sentence.translation,
-          sentenceGrammar: sentence.grammar,
-          source: 'phrase_cache',
-          latencyMs: Date.now() - startedAt
-        };
+        let resolvedStart = cached.start;
+        let resolvedEnd = cached.end;
+        let resolvedPhrase = cached.phrase;
+        let validCacheHit = true;
+
+        if (cached.matchedType === 'word' && isSingleToken) {
+          resolvedStart = spanStart;
+          resolvedEnd = spanEnd;
+        } else if (cached.matchedType === 'phrase') {
+          const cachedSpanCovers =
+            Number.isInteger(cached.start) &&
+            Number.isInteger(cached.end) &&
+            cached.start >= 0 &&
+            cached.end < tokens.length &&
+            spanStart >= cached.start &&
+            spanEnd <= cached.end;
+          if (!cachedSpanCovers) {
+            const realigned = alignPhrasesToTokens(
+              tokens,
+              [
+                {
+                  start: spanStart,
+                  text: cached.text,
+                  lemma: cached.lemma,
+                  type: cached.category,
+                  meaning: cached.meaning,
+                  note: cached.note
+                }
+              ],
+              false
+            );
+            const matchNearSpan = realigned.find(
+              (p) => spanStart >= p.start && spanEnd <= p.end
+            );
+            if (matchNearSpan) {
+              resolvedStart = matchNearSpan.start;
+              resolvedEnd = matchNearSpan.end;
+              resolvedPhrase = matchNearSpan;
+            } else {
+              validCacheHit = false;
+            }
+          }
+        }
+
+        if (validCacheHit) {
+          const phonetic =
+            cached.phonetic ||
+            (isSingleToken ? lookupOfflineWord(cached.lemma || targetText)?.phonetic : undefined);
+          const rootFields =
+            cached.matchedType === 'word'
+              ? this.resolveWordRootsForLookup(cached.lemma || targetText, targetText, aiReady)
+              : {};
+          return {
+            ...cached,
+            ...rootFields,
+            start: resolvedStart,
+            end: resolvedEnd,
+            phrase: resolvedPhrase,
+            phonetic: phonetic || undefined,
+            sentenceId: sentence.id,
+            canEnhanceWithAi: false,
+            chunk: findChunk(spanStart),
+            sentenceTranslation: sentence.translation,
+            sentenceGrammar: sentence.grammar,
+            source: 'phrase_cache',
+            latencyMs: Date.now() - startedAt
+          };
+        }
       }
     }
 

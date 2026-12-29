@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { AuthStatusResponse } from '@readbook/shared';
 import { Loader2 } from 'lucide-react';
 import { ApiError, registerUnauthorizedHandler } from './lib/api';
+import { ttsPlayer } from './lib/tts';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthGate } from './components/AuthGate';
 import { AppLayout } from './components/AppLayout';
@@ -46,6 +47,7 @@ const queryClient = new QueryClient({
 });
 
 registerUnauthorizedHandler(() => {
+  ttsPlayer.stop();
   queryClient.setQueryData<AuthStatusResponse | undefined>(['auth-status'], (prev) =>
     prev ? { ...prev, authenticated: false } : undefined
   );

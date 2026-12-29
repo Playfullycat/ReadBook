@@ -36,6 +36,8 @@ interface MemoryCacheEntry {
 const MAX_CACHE_FILES = 3000;
 const MAX_CACHE_BYTES = 500 * 1024 * 1024;
 const MAX_STORED_PREFETCH_JOBS = 100;
+const PRUNE_WRITE_INTERVAL = 20;
+const PRUNE_TIME_INTERVAL_MS = 10_000;
 const FATAL_PREFETCH_ERROR_RE = /HTTP 401|HTTP 402|HTTP 403|API Key|余额不足|quota/i;
 
 type RemoteTtsConfig = TtsRuntimeConfig & { provider: Exclude<TtsRuntimeConfig['provider'], 'browser'> };
@@ -49,6 +51,8 @@ export class TtsService {
   private readonly cancelledJobs = new Set<string>();
   private readonly jobPromises = new Map<string, Promise<void>>();
   private cacheEpoch = 0;
+  private writesSinceLastPrune = 0;
+  private lastPruneAt = 0;
 
   constructor(
     private readonly settingsService: SettingsService,
@@ -94,6 +98,17 @@ export class TtsService {
 
     const explicitKey = trimmedKey(overrides.apiKey);
     const explicitBaseUrl = overrides.baseUrl?.trim();
+
+    if (
+      (merged.provider === 'openai_compatible' || merged.provider === 'custom_http') &&
+      explicitBaseUrl &&
+      base.baseUrl.trim().length > 0 &&
+      !isSameUrlOrigin(explicitBaseUrl, base.baseUrl) &&
+      overrides.customHeaders === undefined &&
+      base.customHeaders.trim().length > 0
+    ) {
+      throw new Error('更换 TTS 接口地址测试时，请重新提供或清空自定义请求头');
+    }
 
     if (merged.provider === 'openai_compatible' && merged.reuseAiCredentials) {
       const ai = this.settingsService.getAiRuntimeConfig();
@@ -257,6 +272,10 @@ export class TtsService {
       if (this.prefetchJobs.size <= MAX_STORED_PREFETCH_JOBS) break;
       if (job.status !== 'running') {
         this.prefetchJobs.delete(id);
+        const ck = `${job.bookId}:${job.chapterIndex}`;
+        if (this.activeChapterJobs.get(ck) === id) {
+          this.activeChapterJobs.delete(ck);
+        }
       }
     }
   }
@@ -304,20 +323,36 @@ export class TtsService {
       return;
     }
 
+    const suffix = `${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const audioPath = path.join(this.config.ttsCacheDir, `${key}.audio`);
+    const metaPath = path.join(this.config.ttsCacheDir, `${key}.meta.json`);
+    const tmpAudio = `${audioPath}.${suffix}`;
+    const tmpMeta = `${metaPath}.${suffix}`;
     try {
       fs.mkdirSync(this.config.ttsCacheDir, { recursive: true });
-      const suffix = `${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      const audioPath = path.join(this.config.ttsCacheDir, `${key}.audio`);
-      const metaPath = path.join(this.config.ttsCacheDir, `${key}.meta.json`);
-      const tmpAudio = `${audioPath}.${suffix}`;
-      const tmpMeta = `${metaPath}.${suffix}`;
-      fs.writeFileSync(tmpAudio, audio);
-      fs.renameSync(tmpAudio, audioPath);
       const meta: CacheMeta = { contentType, createdAt: Date.now() };
+      fs.writeFileSync(tmpAudio, audio);
       fs.writeFileSync(tmpMeta, JSON.stringify(meta), 'utf8');
+      fs.renameSync(tmpAudio, audioPath);
       fs.renameSync(tmpMeta, metaPath);
-      this.pruneDiskCache();
-    } catch {}
+      this.writesSinceLastPrune += 1;
+      const now = Date.now();
+      if (
+        this.writesSinceLastPrune >= PRUNE_WRITE_INTERVAL ||
+        now - this.lastPruneAt >= PRUNE_TIME_INTERVAL_MS
+      ) {
+        this.writesSinceLastPrune = 0;
+        this.lastPruneAt = now;
+        this.pruneDiskCache();
+      }
+    } catch {
+      try {
+        if (fs.existsSync(tmpAudio)) fs.unlinkSync(tmpAudio);
+      } catch {}
+      try {
+        if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta);
+      } catch {}
+    }
   }
 
   private pruneDiskCache(): void {
@@ -505,7 +540,9 @@ export class TtsService {
 
     if (this.useDiskCache && fs.existsSync(this.config.ttsCacheDir)) {
       for (const file of fs.readdirSync(this.config.ttsCacheDir)) {
-        if (!file.endsWith('.audio') && !file.endsWith('.meta.json')) continue;
+        if (!file.endsWith('.audio') && !file.endsWith('.meta.json') && !file.endsWith('.tmp')) {
+          continue;
+        }
         try {
           fs.unlinkSync(path.join(this.config.ttsCacheDir, file));
           if (file.endsWith('.audio')) clearedFiles += 1;
@@ -728,6 +765,25 @@ export class TtsService {
     }
 
     return { ...job };
+  }
+
+  cancelJobsForBook(bookId: string): number {
+    let cancelled = 0;
+    for (const [jobId, job] of this.prefetchJobs.entries()) {
+      if (job.bookId === bookId && job.status === 'running') {
+        this.cancelPrefetchJob(jobId);
+        cancelled += 1;
+      }
+    }
+    return cancelled;
+  }
+
+  cancelAllPrefetchJobs(): void {
+    for (const [jobId, job] of this.prefetchJobs.entries()) {
+      if (job.status === 'running') {
+        this.cancelPrefetchJob(jobId);
+      }
+    }
   }
 
   async waitForPrefetchIdle(): Promise<void> {

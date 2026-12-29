@@ -186,15 +186,91 @@ function extFromMediaType(mediaType: string | undefined, href: string): string {
   return ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext) ? ext : '.jpg';
 }
 
+const MAX_EPUB_ENTRIES = 5000;
+const MAX_XML_BYTES = 4 * 1024 * 1024;
+const MAX_CHAPTER_BYTES = 8 * 1024 * 1024;
+const MAX_COVER_BYTES = 10 * 1024 * 1024;
+const MAX_EPUB_TOTAL_BYTES = 120 * 1024 * 1024;
+const MAX_SPINE_CHAPTERS = 600;
+
+async function readZipEntryBounded(
+  entry: JSZip.JSZipObject,
+  maxBytes: number,
+  overflowMessage: string
+): Promise<Buffer> {
+  if (maxBytes < 0) {
+    throw new Error(overflowMessage);
+  }
+  return new Promise<Buffer>((resolve, reject) => {
+    const stream = entry.nodeStream('nodebuffer') as NodeJS.ReadableStream & {
+      destroy?: (error?: Error) => void;
+    };
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      if (typeof stream.destroy === 'function') {
+        stream.destroy();
+      }
+      reject(err);
+    };
+
+    stream.on('data', (chunk: Buffer | Uint8Array | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        fail(new Error(overflowMessage));
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    stream.on('error', (err) => {
+      fail(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    stream.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, total));
+    });
+  });
+}
+
 export async function parseEpub(buffer: Buffer, fallbackTitle = 'Untitled Book'): Promise<ParsedEpub> {
   const zip = await JSZip.loadAsync(buffer);
+  if (Object.keys(zip.files).length > MAX_EPUB_ENTRIES) {
+    throw new Error('EPUB 文件内条目数量超出安全上限 (5000)');
+  }
+
+  let extractedBytes = 0;
+  const readBounded = async (
+    entry: JSZip.JSZipObject,
+    perEntryCap: number,
+    overflowMessage: string
+  ): Promise<Buffer> => {
+    const remaining = MAX_EPUB_TOTAL_BYTES - extractedBytes;
+    const data = await readZipEntryBounded(
+      entry,
+      Math.min(perEntryCap, remaining),
+      overflowMessage
+    );
+    extractedBytes += data.byteLength;
+    return data;
+  };
 
   const containerEntry = zip.file('META-INF/container.xml');
   if (!containerEntry) {
     throw new Error('无效的 EPUB 文件：缺少 META-INF/container.xml');
   }
 
-  const containerXml = await containerEntry.async('string');
+  const containerXml = (
+    await readBounded(containerEntry, MAX_XML_BYTES, 'EPUB 内部 XML 文件体积超出安全上限 (4MB)')
+  ).toString('utf8');
   const containerDoc = xmlParser.parse(containerXml) as Record<string, unknown>;
   const rootfiles = (
     (containerDoc.container as Record<string, unknown> | undefined)?.rootfiles as
@@ -216,7 +292,9 @@ export async function parseEpub(buffer: Buffer, fallbackTitle = 'Untitled Book')
   }
 
   const opfDir = path.posix.dirname(opfPath) === '.' ? '' : path.posix.dirname(opfPath);
-  const opfXml = await opfEntry.async('string');
+  const opfXml = (
+    await readBounded(opfEntry, MAX_XML_BYTES, 'EPUB OPF 清单体积超出安全上限 (4MB)')
+  ).toString('utf8');
   const opfDoc = xmlParser.parse(opfXml) as Record<string, unknown>;
   const pkg = opfDoc.package as Record<string, unknown> | undefined;
   const metadata = (pkg?.metadata as Record<string, unknown> | undefined) ?? {};
@@ -261,7 +339,9 @@ export async function parseEpub(buffer: Buffer, fallbackTitle = 'Untitled Book')
     if (item.properties.split(/\s+/).includes('nav')) {
       const navEntry = zip.file(item.fullPath);
       if (navEntry) {
-        const navHtml = await navEntry.async('string');
+        const navHtml = (
+          await readBounded(navEntry, MAX_XML_BYTES, 'EPUB 导航文件体积超出安全上限 (4MB)')
+        ).toString('utf8');
         const navDir =
           path.posix.dirname(item.fullPath) === '.' ? '' : path.posix.dirname(item.fullPath);
         collectNavXhtmlTitles(navHtml, navDir, titleMap);
@@ -276,7 +356,9 @@ export async function parseEpub(buffer: Buffer, fallbackTitle = 'Untitled Book')
   if (ncxItem) {
     const ncxEntry = zip.file(ncxItem.fullPath);
     if (ncxEntry) {
-      const ncxXml = await ncxEntry.async('string');
+      const ncxXml = (
+        await readBounded(ncxEntry, MAX_XML_BYTES, 'EPUB 目录文件体积超出安全上限 (4MB)')
+      ).toString('utf8');
       const ncxDoc = xmlParser.parse(ncxXml) as Record<string, unknown>;
       const navMap = (ncxDoc.ncx as Record<string, unknown> | undefined)?.navMap as
         | Record<string, unknown>
@@ -308,8 +390,12 @@ export async function parseEpub(buffer: Buffer, fallbackTitle = 'Untitled Book')
   if (coverItem) {
     const coverEntry = zip.file(coverItem.fullPath);
     if (coverEntry) {
-      const data = await coverEntry.async('nodebuffer');
-      if (data.length > 0 && data.length <= 10 * 1024 * 1024) {
+      const data = await readBounded(
+        coverEntry,
+        MAX_COVER_BYTES,
+        'EPUB 封面图片体积超出安全上限 (10MB)'
+      );
+      if (data.length > 0) {
         cover = {
           data,
           ext: extFromMediaType(coverItem.mediaType, coverItem.href)
@@ -318,11 +404,12 @@ export async function parseEpub(buffer: Buffer, fallbackTitle = 'Untitled Book')
     }
   }
 
-  // Parse spine documents in reading order
   const spineRefs = toArray(spineNode.itemref) as Array<Record<string, unknown>>;
   const chapters: ParsedChapter[] = [];
+  const seenChapterPaths = new Set<string>();
 
   for (const ref of spineRefs) {
+    if (chapters.length >= MAX_SPINE_CHAPTERS) break;
     const idref = String(ref['@_idref'] ?? '');
     const item = manifestById.get(idref);
     if (!item) continue;
@@ -332,11 +419,17 @@ export async function parseEpub(buffer: Buffer, fallbackTitle = 'Untitled Book')
     if (item.properties.split(/\s+/).includes('nav')) {
       continue;
     }
+    if (seenChapterPaths.has(item.fullPath)) {
+      continue;
+    }
+    seenChapterPaths.add(item.fullPath);
 
     const entry = zip.file(item.fullPath);
     if (!entry) continue;
 
-    const html = await entry.async('string');
+    const html = (
+      await readBounded(entry, MAX_CHAPTER_BYTES, 'EPUB 章节文件体积超出安全上限 (8MB)')
+    ).toString('utf8');
     const { heading, paragraphs } = extractHtmlChapterContent(html);
     if (paragraphs.length === 0) continue;
 

@@ -1,7 +1,8 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="sepia">
+<html lang="zh-CN" translate="no" data-theme="sepia">
   <head>
     <meta charset="UTF-8" />
+    <meta name="google" content="notranslate" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#faf7f0" />
     <meta name="description" content="ReadBook · 自托管 AI 英语意群与词组沉浸阅读器" />
@@ -22,6 +23,8 @@
             document.documentElement.setAttribute('data-theme', t);
             var m = document.querySelector('meta[name="theme-color"]');
             if (m) m.setAttribute('content', colors[t]);
+            var sb = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+            if (sb) sb.setAttribute('content', t === 'dark' ? 'black-translucent' : 'default');
           }
         } catch (e) {}
       })();

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import { getCookie } from 'hono/cookie';
 import { serveStatic } from '@hono/node-server/serve-static';
 import type { ServerConfig } from './config.js';
 import type { DatabaseContext } from './db/index.js';
@@ -21,6 +22,7 @@ import {
   createRateLimitMiddleware,
   securityHeadersMiddleware
 } from './middleware/security.middleware.js';
+import { SESSION_COOKIE_NAME } from './lib/auth.js';
 import { createHealthRoutes } from './routes/health.routes.js';
 import { createAuthRoutes } from './routes/auth.routes.js';
 import { createSettingsRoutes } from './routes/settings.routes.js';
@@ -109,8 +111,8 @@ export function createAppWithServices({
 
   app.use('*', securityHeadersMiddleware());
 
+  const allowSet = new Set(config.allowedOrigins);
   if (config.allowedOrigins.length > 0) {
-    const allowSet = new Set(config.allowedOrigins);
     app.use(
       '/api/*',
       cors({
@@ -120,7 +122,33 @@ export function createAppWithServices({
     );
   }
 
-  app.use(
+  const csrfMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+  app.use('/api/*', async (c, next) => {
+    if (!csrfMethods.has(c.req.method)) return next();
+    const origin = c.req.header('origin');
+    const sessionCookie = getCookie(c, SESSION_COOKIE_NAME);
+    if (!origin || !sessionCookie) return next();
+    if (allowSet.has(origin)) return next();
+    try {
+      const originUrl = new URL(origin);
+      if (originUrl.protocol === 'http:' || originUrl.protocol === 'https:') {
+        const reqHost = (c.req.header('host') || new URL(c.req.url).host).trim().toLowerCase();
+        if (originUrl.host.toLowerCase() === reqHost) {
+          return next();
+        }
+      }
+    } catch {}
+    return c.json({ error: '跨域请求已被拒绝' }, 403);
+  });
+
+  app.use('/api/*', async (c, next) => {
+    if (c.req.path !== '/api/health' && backupService.isRestoring()) {
+      return c.json({ error: '系统正在执行备份恢复，请稍后重试' }, 503);
+    }
+    return next();
+  });
+
+  app.post(
     '/api/auth/login',
     createRateLimitMiddleware({
       windowMs: 10 * 60 * 1000,
@@ -130,12 +158,22 @@ export function createAppWithServices({
     })
   );
 
+  app.put(
+    '/api/settings/security/password',
+    createRateLimitMiddleware({
+      windowMs: 10 * 60 * 1000,
+      maxRequests: 20,
+      trustProxy: config.trustProxy,
+      message: '密码修改尝试过于频繁，请 10 分钟后再试'
+    })
+  );
+
   app.use('/api/*', createAuthMiddleware(config, settingsService));
 
   app.route('/api/health', createHealthRoutes(dbCtx, config));
   app.route('/api/auth', createAuthRoutes(config, settingsService));
   app.route('/api/settings', createSettingsRoutes(config, settingsService, fetchImpl));
-  app.route('/api/books', createBooksRoutes(bookService, preprocessService));
+  app.route('/api/books', createBooksRoutes(bookService, preprocessService, ttsService));
   app.route('/api/preprocess', createPreprocessRoutes(preprocessService));
   app.route('/api/analysis', createAnalysisRoutes(analysisService, preprocessService));
   app.route('/api/vocab', createVocabRoutes(vocabService));
@@ -187,7 +225,7 @@ export function createAppWithServices({
 
   app.onError((err, c) => {
     console.error('[ReadBook Server Error]', err);
-    return c.json({ error: err.message || 'Internal Server Error' }, 500);
+    return c.json({ error: '服务器内部错误，请稍后重试' }, 500);
   });
 
   if (autoResumeJobs) {

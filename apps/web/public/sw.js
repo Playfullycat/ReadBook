@@ -1,4 +1,5 @@
-const CACHE_NAME = 'readbook-shell-v2';
+const CACHE_NAME = 'readbook-shell-v4';
+const MAX_ASSET_CACHE_ENTRIES = 80;
 const PRECACHE_URLS = [
   '/manifest.webmanifest',
   '/favicon.svg',
@@ -15,6 +16,15 @@ function isCacheableStaticResponse(response, pathname) {
     return false;
   }
   return true;
+}
+
+async function pruneAssetCache(cache) {
+  const keys = await cache.keys();
+  const assetKeys = keys.filter((req) => new URL(req.url).pathname.startsWith('/assets/'));
+  const excess = assetKeys.length - MAX_ASSET_CACHE_ENTRIES;
+  for (let i = 0; i < excess; i += 1) {
+    await cache.delete(assetKeys[i]);
+  }
 }
 
 self.addEventListener('install', (event) => {
@@ -90,7 +100,10 @@ self.addEventListener('fetch', (event) => {
             const copy = response.clone();
             caches
               .open(CACHE_NAME)
-              .then((cache) => cache.put(request, copy))
+              .then(async (cache) => {
+                await cache.put(request, copy);
+                await pruneAssetCache(cache);
+              })
               .catch(() => undefined);
           }
           return response;

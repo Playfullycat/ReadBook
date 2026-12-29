@@ -103,6 +103,7 @@ export class PreprocessService {
   private readonly listeners = new Set<SseListener>();
   private readonly sseClosers = new Set<() => void>();
   private readonly runStates = new Map<string, ActiveRunState>();
+  private readonly jobAbortControllers = new Map<string, AbortController>();
   private runningPromises: Promise<void>[] = [];
 
   private readonly phraseLexiconService: PhraseLexiconService;
@@ -289,11 +290,23 @@ export class PreprocessService {
     return { totalInScope, alreadyDone, pendingByChapter };
   }
 
+  private listActiveJobsForBook(bookId: string): PreprocessJobSummary[] {
+    const rows = this.dbCtx.db
+      .prepare(
+        `SELECT j.*, b.title AS book_title
+         FROM preprocess_jobs j
+         LEFT JOIN books b ON b.id = j.book_id
+         WHERE j.book_id = ? AND j.status IN ('queued', 'running', 'paused')
+         ORDER BY j.created_at DESC`
+      )
+      .all(bookId) as unknown as PreprocessJobRow[];
+
+    return rows.map(mapJobRow);
+  }
+
   enqueueJob(input: StartPreprocessInput): PreprocessJobSummary {
     const targetChapters = this.resolveTargetChapters(input);
-    const existingForBook = this.listJobs(input.bookId).filter(
-      (j) => j.status === 'queued' || j.status === 'running' || j.status === 'paused'
-    );
+    const existingForBook = this.listActiveJobsForBook(input.bookId);
 
     for (const active of existingForBook) {
       if (
@@ -373,6 +386,7 @@ export class PreprocessService {
     if (this.runStates.has(jobId)) {
       this.runStates.set(jobId, 'pausing');
     }
+    this.jobAbortControllers.get(jobId)?.abort();
     if (job.status === 'queued' || job.status === 'running') {
       this.updateJobRecord(jobId, { status: 'paused' });
     }
@@ -405,6 +419,7 @@ export class PreprocessService {
     if (this.runStates.has(jobId)) {
       this.runStates.set(jobId, 'cancelling');
     }
+    this.jobAbortControllers.get(jobId)?.abort();
     if (
       job.status === 'queued' ||
       job.status === 'paused' ||
@@ -412,28 +427,52 @@ export class PreprocessService {
       job.status === 'failed'
     ) {
       this.updateJobRecord(jobId, { status: 'cancelled' });
-      const firstChapter = this.dbCtx.db
-        .prepare('SELECT id FROM chapters WHERE book_id = ? ORDER BY chapter_index ASC LIMIT 1')
-        .get(job.bookId) as { id: string } | undefined;
-      if (firstChapter) {
-        this.analysisService.recomputeChapterAndBookStatus(firstChapter.id);
+      const otherActive = this.dbCtx.db
+        .prepare(
+          `SELECT 1 FROM preprocess_jobs
+           WHERE book_id = ? AND id != ? AND status IN ('queued', 'running')
+           LIMIT 1`
+        )
+        .get(job.bookId, jobId);
+      const hasOtherActive = Boolean(otherActive);
+
+      const inFlightChapters = this.dbCtx.db
+        .prepare(
+          `SELECT id FROM chapters
+           WHERE book_id = ? AND analysis_status IN ('processing', 'queued')
+           ORDER BY chapter_index ASC`
+        )
+        .all(job.bookId) as Array<{ id: string }>;
+
+      if (inFlightChapters.length > 0) {
+        for (const ch of inFlightChapters) {
+          this.analysisService.recomputeChapterAndBookStatus(ch.id, {
+            skipBookStatus: hasOtherActive
+          });
+        }
+      } else if (!hasOtherActive) {
+        const firstChapter = this.dbCtx.db
+          .prepare('SELECT id FROM chapters WHERE book_id = ? ORDER BY chapter_index ASC LIMIT 1')
+          .get(job.bookId) as { id: string } | undefined;
+        if (firstChapter) {
+          this.analysisService.recomputeChapterAndBookStatus(firstChapter.id);
+        }
       }
     }
     return this.getJob(jobId);
   }
 
   cancelJobsForBook(bookId: string): void {
-    const jobs = this.listJobs(bookId);
+    const jobs = this.listActiveJobsForBook(bookId);
     for (const j of jobs) {
-      if (j.status === 'queued' || j.status === 'running' || j.status === 'paused') {
-        this.cancelJob(j.id);
-      }
+      this.cancelJob(j.id);
     }
   }
 
   async pauseAllAndDrain(): Promise<void> {
     for (const jobId of this.runStates.keys()) {
       this.runStates.set(jobId, 'pausing');
+      this.jobAbortControllers.get(jobId)?.abort();
     }
     await this.waitForIdle();
   }
@@ -500,20 +539,30 @@ export class PreprocessService {
   private scheduleRunner(jobId: string): void {
     if (this.runStates.has(jobId)) return;
     this.runStates.set(jobId, 'running');
+    const abortController = new AbortController();
+    this.jobAbortControllers.set(jobId, abortController);
 
-    const promise = this.runJob(jobId).finally(() => {
-      const endState = this.runStates.get(jobId);
-      this.runStates.delete(jobId);
-      if (endState === 'restarting') {
-        this.scheduleRunner(jobId);
-      }
-      this.runningPromises = this.runningPromises.filter((p) => p !== promise);
-    });
+    const promise = this.runJob(jobId, abortController.signal)
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        try {
+          this.updateJobRecord(jobId, { status: 'failed', errorMessage: msg });
+        } catch {}
+      })
+      .finally(() => {
+        const endState = this.runStates.get(jobId);
+        this.runStates.delete(jobId);
+        this.jobAbortControllers.delete(jobId);
+        if (endState === 'restarting') {
+          this.scheduleRunner(jobId);
+        }
+        this.runningPromises = this.runningPromises.filter((p) => p !== promise);
+      });
 
     this.runningPromises.push(promise);
   }
 
-  private async runJob(jobId: string): Promise<void> {
+  private async runJob(jobId: string, signal?: AbortSignal): Promise<void> {
     const job = this.getJob(jobId);
     if (!job || job.status === 'cancelled' || job.status === 'paused' || job.status === 'done') {
       return;
@@ -648,6 +697,7 @@ export class PreprocessService {
             model,
             reasoningEffort,
             timeoutMs: effectiveTimeoutMs,
+            signal,
             fetchImpl: this.fetchImpl,
             skipKnownPhrases,
             extraSupplementMatcher: (tokens) =>
@@ -664,7 +714,11 @@ export class PreprocessService {
             consecutiveFailures = 0;
           }
 
-          processedUnits += savedCount;
+          processedUnits = this.loadPendingSentences(
+            job.bookId,
+            job.targetChapters,
+            job.mode
+          ).alreadyDone;
           if (curState === 'running' || curState === 'pausing') {
             this.updateJobRecord(jobId, {
               status: curState === 'pausing' ? 'paused' : 'running',
@@ -673,6 +727,9 @@ export class PreprocessService {
             });
           }
         } catch (err) {
+          if (!isContinuing() || signal?.aborted) {
+            return;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           lastBatchError = msg;
           if (isPermanentAiError(err)) {
@@ -709,7 +766,9 @@ export class PreprocessService {
                 baseUrl: ai.baseUrl,
                 apiKey: ai.apiKey,
                 model,
+                reasoningEffort,
                 timeoutMs: effectiveTimeoutMs,
+                signal,
                 fetchImpl: this.fetchImpl,
                 skipKnownPhrases,
                 extraSupplementMatcher: (tokens) =>
@@ -718,7 +777,11 @@ export class PreprocessService {
               if (!isContinuing()) break;
               const saved = saveBatchResults(ch.chapterId, [sent], retryMap);
               if (saved > 0) {
-                processedUnits += saved;
+                processedUnits = this.loadPendingSentences(
+                  job.bookId,
+                  job.targetChapters,
+                  job.mode
+                ).alreadyDone;
                 this.updateJobRecord(jobId, {
                   status: 'running',
                   processedUnits,
@@ -726,15 +789,12 @@ export class PreprocessService {
                 });
               }
             } catch (err) {
+              if (!isContinuing() || signal?.aborted) break;
               lastBatchError = err instanceof Error ? err.message : String(err);
             }
           }
         }
       }
-    }
-
-    for (const ch of pendingByChapter) {
-      this.analysisService.recomputeChapterAndBookStatus(ch.chapterId);
     }
 
     const exitState = this.runStates.get(jobId);
@@ -745,6 +805,10 @@ export class PreprocessService {
 
     if (exitState === 'restarting') {
       return;
+    }
+
+    for (const ch of pendingByChapter) {
+      this.analysisService.recomputeChapterAndBookStatus(ch.chapterId);
     }
 
     if (exitState === 'pausing') {

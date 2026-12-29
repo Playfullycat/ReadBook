@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
 import { createDatabase } from '../db/index.js';
@@ -282,6 +284,57 @@ describe('Stage 7: SQLite Online Backup, Encryption & Remote WebDAV Restore', ()
       expect(rr.ok).toBe(true);
       expect(rr.restoredBooksCount).toBe(1);
       expect(env.services.bookService.listBooks()).toHaveLength(1);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('rejects backups missing core tables, future schemaVersion, and oversized manifest entries without modifying live DB', async () => {
+    const env = createDiskEnv();
+    try {
+      const book = env.services.bookService.seedSampleBook();
+      const valid = await env.services.backupService.exportLocalBackup();
+
+      const futureZip = await JSZip.loadAsync(valid.buffer);
+      const manifest = JSON.parse(await futureZip.file('manifest.json')!.async('string'));
+      futureZip.file(
+        'manifest.json',
+        JSON.stringify({ ...manifest, schemaVersion: manifest.schemaVersion + 10 })
+      );
+      const futureBuf = await futureZip.generateAsync({ type: 'nodebuffer' });
+      await expect(env.services.backupService.restoreFromBuffer(futureBuf)).rejects.toThrow();
+
+      const missingTableZip = await JSZip.loadAsync(valid.buffer);
+      const dbBytes = await missingTableZip.file('readbook.db')!.async('nodebuffer');
+      const tmpPath = path.join(env.tmpDir, 'drop-table.db');
+      fs.writeFileSync(tmpPath, dbBytes);
+      const { DatabaseSync } = await import('node:sqlite');
+      const tempDb = new DatabaseSync(tmpPath);
+      tempDb.exec('DROP TABLE vocab_items;');
+      tempDb.close();
+      const tamperedDbBytes = fs.readFileSync(tmpPath);
+      missingTableZip.file('readbook.db', tamperedDbBytes);
+      missingTableZip.file(
+        'manifest.json',
+        JSON.stringify({
+          ...manifest,
+          dbSha256: crypto.createHash('sha256').update(tamperedDbBytes).digest('hex')
+        })
+      );
+      const missingTableBuf = await missingTableZip.generateAsync({ type: 'nodebuffer' });
+      await expect(env.services.backupService.restoreFromBuffer(missingTableBuf)).rejects.toThrow();
+
+      const hugeManifestZip = await JSZip.loadAsync(valid.buffer);
+      hugeManifestZip.file('manifest.json', ' '.repeat(2 * 1024 * 1024) + JSON.stringify(manifest));
+      const hugeManifestBuf = await hugeManifestZip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE'
+      });
+      await expect(env.services.backupService.restoreFromBuffer(hugeManifestBuf)).rejects.toThrow();
+
+      const books = env.services.bookService.listBooks();
+      expect(books).toHaveLength(1);
+      expect(books[0].id).toBe(book.id);
     } finally {
       env.cleanup();
     }

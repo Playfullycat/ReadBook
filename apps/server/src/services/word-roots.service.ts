@@ -139,7 +139,11 @@ export function lookupCachedOrOfflineWordRoots(
   const norm = normalizeLookupToken(rawWord);
   if (!norm) return null;
 
-  const candidates = resolveWordCandidateLemmas(rawWord, { includeDegree: false });
+  const baseCandidates = resolveWordCandidateLemmas(rawWord, { includeDegree: false });
+  const degreeCandidates = resolveWordCandidateLemmas(rawWord, { includeDegree: true }).filter(
+    (c) => !baseCandidates.includes(c)
+  );
+  const candidates = [...baseCandidates, ...degreeCandidates];
 
   const stmt = db.prepare(
     'SELECT normalized_lemma, lemma, morphemes_json FROM word_roots WHERE normalized_lemma = ?'
@@ -191,6 +195,8 @@ Return STRICT JSON ONLY:
 { "lemma": "base word", "origins": ["Latin"], "etymology": "From Latin ...", "morphemes": [{ "part": "dis-", "kind": "prefix", "origin": "Latin", "meaning": "apart, not", "siblings": ["disconnect", "disappear", "dismiss", "disable"] }], "siblings": ["company", "accompany"] }`;
 
 export class WordRootsService {
+  private readonly inflightAi = new Map<string, Promise<WordRootsInfo>>();
+
   constructor(
     private readonly dbCtx: DatabaseContext,
     private readonly settingsService: SettingsService,
@@ -212,6 +218,19 @@ export class WordRootsService {
       return cached;
     }
 
+    const existing = this.inflightAi.get(norm);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = this.runAiAnalysis(norm, sentenceContext).finally(() => {
+      this.inflightAi.delete(norm);
+    });
+    this.inflightAi.set(norm, promise);
+    return promise;
+  }
+
+  private async runAiAnalysis(norm: string, sentenceContext?: string): Promise<WordRootsInfo> {
     const ai = this.settingsService.getAiRuntimeConfig();
     if (!isAiReady(ai)) {
       throw new Error('尚未配置 AI API Key，请先前往「系统设置」配置模型接口');
@@ -249,17 +268,23 @@ export class WordRootsService {
     const stored = parseStoredPayload(parsed);
 
     if (stored.morphemes.length > 0 || stored.etymology) {
-      this.dbCtx.db
-        .prepare(
-          `INSERT INTO word_roots (normalized_lemma, lemma, morphemes_json, source, created_at, updated_at)
-           VALUES (?, ?, ?, 'ai', datetime('now'), datetime('now'))
-           ON CONFLICT(normalized_lemma) DO UPDATE SET
-             lemma = excluded.lemma,
-             morphemes_json = excluded.morphemes_json,
-             source = 'ai',
-             updated_at = datetime('now')`
-        )
-        .run(lemma, lemma, JSON.stringify(stored));
+      const serialized = JSON.stringify(stored);
+      const upsertStmt = this.dbCtx.db.prepare(
+        `INSERT INTO word_roots (normalized_lemma, lemma, morphemes_json, source, created_at, updated_at)
+         VALUES (?, ?, ?, 'ai', datetime('now'), datetime('now'))
+         ON CONFLICT(normalized_lemma) DO UPDATE SET
+           lemma = excluded.lemma,
+           morphemes_json = excluded.morphemes_json,
+           source = 'ai',
+           updated_at = datetime('now')`
+      );
+      upsertStmt.run(lemma, lemma, serialized);
+      if (
+        lemma !== norm &&
+        !resolveWordCandidateLemmas(norm, { includeDegree: true }).includes(lemma)
+      ) {
+        upsertStmt.run(norm, lemma, serialized);
+      }
     }
 
     const morphemes = hydrateWordRootMorphemes(norm, lemma, stored.morphemes);

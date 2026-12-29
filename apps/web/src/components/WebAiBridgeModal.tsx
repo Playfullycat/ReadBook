@@ -20,6 +20,7 @@ import {
   X
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useOverlayLayer } from '../hooks/useOverlayLayer';
 
 export type WebAiBridgeTarget =
   | {
@@ -783,17 +784,16 @@ export function WebAiBridgeModal({ target, onClose }: WebAiBridgeModalProps) {
   useEffect(() => {
     if (!target) {
       setIsImporting(false);
-      return;
     }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isImporting) {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [target, isImporting, onClose]);
+  }, [target]);
+
+  const handleDismiss = useCallback(() => {
+    if (!isImporting) {
+      onClose();
+    }
+  }, [isImporting, onClose]);
+
+  useOverlayLayer(Boolean(target), handleDismiss, { lockScroll: true });
 
   if (!target) return null;
 
@@ -809,16 +809,14 @@ export function WebAiBridgeModal({ target, onClose }: WebAiBridgeModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5"
-      onClick={() => {
-        if (!isImporting) onClose();
-      }}
+      className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5"
+      onClick={handleDismiss}
     >
       <div
         role="dialog"
         aria-modal="true"
-        aria-labelledby="web-ai-bridge-title"
-        className="surface-card rounded-3xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden"
+        aria-label={modalTitle}
+        className="surface-card rounded-3xl w-full max-w-2xl max-h-[90dvh] flex flex-col shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div
@@ -833,7 +831,7 @@ export function WebAiBridgeModal({ target, onClose }: WebAiBridgeModalProps) {
               <Sparkles className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h3 id="web-ai-bridge-title" className="text-sm sm:text-base font-bold m-0 truncate">{modalTitle}</h3>
+              <h3 className="text-sm sm:text-base font-bold m-0 truncate">{modalTitle}</h3>
               <p className="text-[11px] text-muted m-0 truncate">
                 复制提示词到任意网页端 AI 对话，粘贴回复即可零 API 成本入库
               </p>
@@ -843,9 +841,9 @@ export function WebAiBridgeModal({ target, onClose }: WebAiBridgeModalProps) {
           <button
             type="button"
             disabled={isImporting}
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1.5 rounded-lg text-muted hover:text-primary cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+            onClick={handleDismiss}
+            aria-label="关闭网页 AI 协作窗口"
+            className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-muted hover:text-primary cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
           >
             <X className="w-4 h-4" />
           </button>

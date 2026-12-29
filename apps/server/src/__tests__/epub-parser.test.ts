@@ -111,4 +111,26 @@ describe('EPUB Parser', () => {
       'They decided to move forward without looking up every single word.'
     ]);
   });
+
+  it('deduplicates duplicate spine idrefs and rejects oversized decompressed chapter entries', async () => {
+    const dupZip = await JSZip.loadAsync(await buildMinimalEpub());
+    const opf = await dupZip.file('OEBPS/content.opf')!.async('string');
+    dupZip.file(
+      'OEBPS/content.opf',
+      opf.replace('<itemref idref="ch1"/>', '<itemref idref="ch1"/><itemref idref="ch1"/>')
+    );
+    const dupParsed = await parseEpub(await dupZip.generateAsync({ type: 'nodebuffer' }));
+    expect(dupParsed.chapters).toHaveLength(2);
+
+    const bombZip = await JSZip.loadAsync(await buildMinimalEpub());
+    bombZip.file(
+      'OEBPS/text/ch1.xhtml',
+      `<html><body><p>${'a'.repeat(9 * 1024 * 1024)}</p></body></html>`
+    );
+    const bombBuf = await bombZip.generateAsync({
+      type: 'nodebuffer',
+      compression: 'DEFLATE'
+    });
+    await expect(parseEpub(bombBuf)).rejects.toThrow();
+  });
 });

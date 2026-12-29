@@ -218,7 +218,7 @@ Return STRICT JSON ONLY:
 
   const aiBroken: BrokenPhraseWarning[] = Array.isArray(parsed.brokenPhrases)
     ? parsed.brokenPhrases
-        .filter((b) => b.phrase && b.reason)
+        .filter((b) => b && typeof b === 'object' && b.phrase && b.reason)
         .map((b) => ({ phrase: String(b.phrase).trim(), reason: String(b.reason).trim() }))
     : [];
 

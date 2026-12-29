@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useTtsState } from '../lib/tts';
+import { useOverlayLayer } from '../hooks/useOverlayLayer';
 import { WordRootsPanel } from './WordRootsPanel';
 
 export interface ActiveLookupTarget {
@@ -57,6 +58,7 @@ export function PhrasePopover({
 }: PhrasePopoverProps) {
   const queryClient = useQueryClient();
   const ttsState = useTtsState();
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const { sentence, tokenIndex, spanStart, spanEnd, anchorRect } = target;
   const hasCustomSpan = spanStart !== undefined && spanEnd !== undefined && spanEnd > spanStart;
 
@@ -158,18 +160,24 @@ export function PhrasePopover({
     onSentenceUpdated
   ]);
 
+  useOverlayLayer(true, onClose);
+
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+    const initialScrollY = window.scrollY;
+    const onScroll = (e: Event) => {
+      if (popoverRef.current && e.target instanceof Node && popoverRef.current.contains(e.target)) {
+        return;
+      }
+      if (Math.abs(window.scrollY - initialScrollY) > 28) {
+        onClose();
+      }
     };
-    const onViewportChange = () => onClose();
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('scroll', onViewportChange, { passive: true });
-    window.addEventListener('resize', onViewportChange);
+    const onResize = () => onClose();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onResize);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('scroll', onViewportChange);
-      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onResize);
     };
   }, [onClose]);
 
@@ -187,13 +195,14 @@ export function PhrasePopover({
     ? joinTokens(sentence.tokens.slice(spanStart!, spanEnd! + 1))
     : clickedWord;
 
-  const POPOVER_W = 368;
-  const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1200;
-  const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800;
-  const centerX = anchorRect.left + anchorRect.width / 2;
-  const left = Math.max(12, Math.min(viewportW - POPOVER_W - 12, centerX - POPOVER_W / 2));
-  const openAbove = anchorRect.bottom + 310 > viewportH && anchorRect.top > 280;
-  const top = openAbove ? Math.max(12, anchorRect.top - 10) : anchorRect.bottom + 10;
+  const vw = typeof document !== 'undefined' ? document.documentElement.clientWidth : 1200;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const cardWidth = Math.min(352, vw - 24);
+  const left = Math.max(12, Math.min(anchorRect.left, vw - cardWidth - 12));
+  const availableBelow = vh - anchorRect.bottom - 16;
+  const availableAbove = anchorRect.top - 16;
+  const placeBelow = availableBelow >= 260 || availableBelow >= availableAbove;
+  const maxHeight = Math.max(180, Math.min(500, placeBelow ? availableBelow : availableAbove));
 
   const isMainSaved = data ? savedKeys.has(data.text.toLowerCase()) : false;
   const chunkText = enclosingChunk
@@ -203,12 +212,15 @@ export function PhrasePopover({
 
   return (
     <div
-      className="fixed z-50 surface-card rounded-2xl shadow-2xl border overflow-hidden max-h-[min(78vh,540px)] flex flex-col"
+      ref={popoverRef}
+      className="fixed z-[55] surface-card rounded-2xl shadow-2xl border overflow-hidden flex flex-col"
       style={{
-        width: `${Math.min(POPOVER_W, viewportW - 24)}px`,
+        width: `${cardWidth}px`,
         left: `${left}px`,
-        top: `${top}px`,
-        transform: openAbove ? 'translateY(-100%)' : undefined,
+        ...(placeBelow
+          ? { top: `${anchorRect.bottom + 8}px` }
+          : { bottom: `${vh - anchorRect.top + 8}px` }),
+        maxHeight: `${maxHeight}px`,
         borderColor: 'var(--border-strong)'
       }}
       onClick={(e) => e.stopPropagation()}
@@ -255,18 +267,18 @@ export function PhrasePopover({
               <span className="inline-flex items-center gap-0.5">
                 <Zap className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
                 {data.source === 'preprocessed'
-                  ? '预处理词组 (0ms)'
+                  ? '预处理词组'
                   : data.source === 'chapter_glossary'
-                    ? `本篇语境词表 (${data.latencyMs}ms)`
+                    ? '本篇语境词表'
                     : data.source === 'offline_dict'
-                      ? `离线基础词典 (${data.latencyMs}ms)`
+                      ? '离线基础词典'
                       : data.source === 'phrase_cache'
-                        ? `缓存命中 (${data.latencyMs}ms)`
+                        ? '缓存命中'
                         : data.source === 'phrase_lexicon'
-                          ? `历史词组库 (${data.latencyMs}ms)`
+                          ? '历史词组库'
                           : data.source === 'local_fallback'
                             ? '本地词组库'
-                            : `AI 语境精讲 (${data.latencyMs}ms)`}
+                            : 'AI 语境精讲'}
               </span>
             </div>
           )}
@@ -276,8 +288,9 @@ export function PhrasePopover({
           <button
             type="button"
             onClick={() => onSpeak(data ? data.text : selectedSpanText)}
-            title="朗读词组/单词"
-            className="p-1.5 rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer"
+            aria-label="朗读词组"
+            title="朗读词组"
+            className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer"
           >
             {ttsState.status === 'loading' &&
             ttsState.activeText === (data ? data.text : selectedSpanText) ? (
@@ -289,15 +302,15 @@ export function PhrasePopover({
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭词组弹窗"
-            className="p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
+            aria-label="关闭释义卡片"
+            className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      <div className="p-4 space-y-3 overflow-y-auto">
+      <div className="p-4 space-y-3 flex-1 min-h-0 overflow-y-auto">
         {loading ? (
           <div className="flex items-center gap-2.5 text-xs text-secondary py-3">
             <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent-primary)' }} />

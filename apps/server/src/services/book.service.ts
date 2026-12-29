@@ -158,26 +158,33 @@ export class BookService {
     }
 
     const dir = path.join(this.config.booksDir, bookId);
-    fs.mkdirSync(dir, { recursive: true });
+    try {
+      fs.mkdirSync(dir, { recursive: true });
 
-    let rawFilePath: string | null = null;
-    let coverPath: string | null = null;
+      let rawFilePath: string | null = null;
+      let coverPath: string | null = null;
 
-    if (rawFile) {
-      const safeExt = rawFile.ext.replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
-      const target = path.join(dir, `source${safeExt}`);
-      fs.writeFileSync(target, rawFile.data);
-      rawFilePath = path.relative(this.config.dataDir, target);
+      if (rawFile) {
+        const safeExt = rawFile.ext.replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
+        const target = path.join(dir, `source${safeExt}`);
+        fs.writeFileSync(target, rawFile.data);
+        rawFilePath = path.relative(this.config.dataDir, target);
+      }
+
+      if (cover) {
+        const safeExt = cover.ext.replace(/[^a-zA-Z0-9.]/g, '') || '.jpg';
+        const target = path.join(dir, `cover${safeExt}`);
+        fs.writeFileSync(target, cover.data);
+        coverPath = path.relative(this.config.dataDir, target);
+      }
+
+      return { rawFilePath, coverPath };
+    } catch (err) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {}
+      throw err;
     }
-
-    if (cover) {
-      const safeExt = cover.ext.replace(/[^a-zA-Z0-9.]/g, '') || '.jpg';
-      const target = path.join(dir, `cover${safeExt}`);
-      fs.writeFileSync(target, cover.data);
-      coverPath = path.relative(this.config.dataDir, target);
-    }
-
-    return { rawFilePath, coverPath };
   }
 
   private saveParsedBook(params: {
@@ -200,31 +207,34 @@ export class BookService {
     const { rawFilePath, coverPath } = this.persistBookFiles(bookId, params.rawFile, params.cover);
 
     const db = this.dbCtx.db;
-    const insertBook = db.prepare(`
-      INSERT INTO books (
-        id, title, author, description, source_type,
-        cover_path, raw_file_path, level_tag,
-        preprocess_status, preprocess_mode,
-        total_chapters, word_count, last_chapter_index
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, 0)
-    `);
-
-    const insertChapter = db.prepare(`
-      INSERT INTO chapters (
-        id, book_id, chapter_index, title, raw_text, word_count,
-        analysis_status, analysis_level, progress_paragraph, pre_reading_done
-      ) VALUES (?, ?, ?, ?, ?, ?, 'none', 'none', 0, 0)
-    `);
-
-    const insertSentence = db.prepare(`
-      INSERT INTO sentences (
-        id, chapter_id, paragraph_index, sentence_index,
-        text, tokens_json, analyzed_level
-      ) VALUES (?, ?, ?, ?, ?, ?, 'none')
-    `);
-
-    db.exec('BEGIN');
+    let txStarted = false;
     try {
+      const insertBook = db.prepare(`
+        INSERT INTO books (
+          id, title, author, description, source_type,
+          cover_path, raw_file_path, level_tag,
+          preprocess_status, preprocess_mode,
+          total_chapters, word_count, last_chapter_index
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, 0)
+      `);
+
+      const insertChapter = db.prepare(`
+        INSERT INTO chapters (
+          id, book_id, chapter_index, title, raw_text, word_count,
+          analysis_status, analysis_level, progress_paragraph, pre_reading_done
+        ) VALUES (?, ?, ?, ?, ?, ?, 'none', 'none', 0, 0)
+      `);
+
+      const insertSentence = db.prepare(`
+        INSERT INTO sentences (
+          id, chapter_id, paragraph_index, sentence_index,
+          text, tokens_json, analyzed_level
+        ) VALUES (?, ?, ?, ?, ?, ?, 'none')
+      `);
+
+      db.exec('BEGIN');
+      txStarted = true;
+
       insertBook.run(
         bookId,
         params.title.trim(),
@@ -264,10 +274,17 @@ export class BookService {
       });
 
       db.exec('COMMIT');
+      txStarted = false;
     } catch (err) {
-      db.exec('ROLLBACK');
+      if (txStarted) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {}
+      }
       if (this.config.dbPath !== ':memory:') {
-        fs.rmSync(path.join(this.config.booksDir, bookId), { recursive: true, force: true });
+        try {
+          fs.rmSync(path.join(this.config.booksDir, bookId), { recursive: true, force: true });
+        } catch {}
       }
       throw err;
     }

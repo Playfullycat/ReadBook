@@ -78,6 +78,14 @@ export function createBackupRoutes(backupService: BackupService): Hono {
   });
 
   app.post('/local/restore', async (c) => {
+    const contentLengthHeader = c.req.header('content-length');
+    if (contentLengthHeader) {
+      const contentLength = Number(contentLengthHeader);
+      if (Number.isFinite(contentLength) && contentLength > MAX_RESTORE_BYTES + 2 * 1024 * 1024) {
+        return c.json({ error: '备份文件超过 250MB 限制' }, 413);
+      }
+    }
+
     const form = await c.req.formData().catch(() => null);
     if (!form) {
       return c.json({ error: '请使用 multipart/form-data 上传备份文件' }, 400);

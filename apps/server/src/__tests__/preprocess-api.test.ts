@@ -371,4 +371,90 @@ describe('Stage 3: Preprocess Queue, On-Demand Analysis & Phrase-First Lookup', 
       dbCtx.close();
     }
   });
+
+  it('aborts in-flight analysis on cancel without clobbering a replacement job and catches unexpected runner throws', async () => {
+    let sawAbort = false;
+    let firstStarted!: () => void;
+    const firstStartedPromise = new Promise<void>((resolve) => {
+      firstStarted = resolve;
+    });
+    let callCount = 0;
+
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      callCount += 1;
+      if (callCount === 1) {
+        firstStarted();
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              sawAbort = true;
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            },
+            { once: true }
+          );
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          model: 'mock',
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  s: [
+                    { id: '0', c: [['Alpha sentence runs.', '甲', '主干']], p: [] },
+                    { id: '1', c: [['Beta sentence runs.', '乙', '主干']], p: [] }
+                  ]
+                })
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const config = loadConfig({ dbPath: ':memory:', envAuthPassword: null });
+    const dbCtx = createDatabase(':memory:');
+    const { app, services } = createAppWithServices({ config, dbCtx, fetchImpl });
+
+    try {
+      services.settingsService.updateAiSettings({
+        baseUrl: 'https://api.mock.local/v1',
+        apiKey: 'sk-test',
+        fastModel: 'mock-fast',
+        strongModel: 'mock-strong',
+        timeoutMs: 15000,
+        concurrency: 1
+      });
+
+      const importRes = await app.request('/api/books/import-text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Cancel Race Book',
+          sourceType: 'paste',
+          preprocessMode: 'light',
+          content: 'Alpha sentence runs. Beta sentence runs.'
+        })
+      });
+      const { book, job: firstJob } = await importRes.json();
+
+      await firstStartedPromise;
+      const replacement = services.preprocessService.enqueueJob({
+        bookId: book.id,
+        mode: 'standard',
+        scope: 'all',
+        firstN: 3
+      });
+      expect(sawAbort).toBe(true);
+      await services.preprocessService.waitForIdle();
+
+      expect(services.preprocessService.getJob(firstJob.id)?.status).toBe('cancelled');
+      expect(services.preprocessService.getJob(replacement.id)?.status).toBe('done');
+    } finally {
+      dbCtx.close();
+    }
+  });
 });

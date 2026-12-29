@@ -9,12 +9,14 @@ import {
 } from '@readbook/shared';
 import type { BookService } from '../services/book.service.js';
 import type { PreprocessService } from '../services/preprocess.service.js';
+import type { TtsService } from '../services/tts.service.js';
 
-const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
 export function createBooksRoutes(
   bookService: BookService,
-  preprocessService?: PreprocessService
+  preprocessService?: PreprocessService,
+  ttsService?: TtsService
 ): Hono {
   const app = new Hono();
 
@@ -138,6 +140,7 @@ export function createBooksRoutes(
   app.delete('/:bookId', (c) => {
     const bookId = c.req.param('bookId');
     preprocessService?.cancelJobsForBook(bookId);
+    ttsService?.cancelJobsForBook(bookId);
     const deleted = bookService.deleteBook(bookId);
     if (!deleted) {
       return c.json({ error: '书籍不存在' }, 404);

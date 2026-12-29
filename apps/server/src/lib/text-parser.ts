@@ -334,9 +334,34 @@ export function parsePlainTextToChapters(
   let currentTitle: string | null = null;
   let currentLines: string[] = [];
   let foundHeadings = 0;
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
 
   for (const line of lines) {
     const trimmed = line.trim();
+    if (isMarkdown) {
+      const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+      if (fenceMatch) {
+        const marker = fenceMatch[1];
+        if (!fenceChar) {
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+        } else if (
+          marker[0] === fenceChar &&
+          marker.length >= fenceLen &&
+          trimmed.slice(marker.length).trim() === ''
+        ) {
+          fenceChar = null;
+          fenceLen = 0;
+        }
+        currentLines.push(line);
+        continue;
+      }
+      if (fenceChar) {
+        currentLines.push(line);
+        continue;
+      }
+    }
     const mdHeadingMatch = isMarkdown ? trimmed.match(/^#{1,2}\s+(.+)$/) : null;
     const isHeading = Boolean(mdHeadingMatch) || (!isMarkdown && isChapterHeadingLine(trimmed));
 

@@ -16,10 +16,11 @@ export function createTrainingRoutes(trainingService: TrainingService): Hono {
 
   app.get('/pre-reading/:bookId/:chapterIndex', async (c) => {
     const bookId = c.req.param('bookId');
-    const chapterIndex = Number.parseInt(c.req.param('chapterIndex'), 10);
-    if (!Number.isInteger(chapterIndex) || chapterIndex < 0) {
+    const rawIndex = c.req.param('chapterIndex');
+    if (!/^\d+$/.test(rawIndex)) {
       return c.json({ error: '无效的章节编号' }, 400);
     }
+    const chapterIndex = Number(rawIndex);
 
     const durationRaw = Number.parseInt(c.req.query('duration') || '3', 10);
     const durationMinutes = [2, 3, 5].includes(durationRaw) ? durationRaw : 3;
@@ -39,20 +40,22 @@ export function createTrainingRoutes(trainingService: TrainingService): Hono {
 
   app.post('/pre-reading/:bookId/:chapterIndex/skip', (c) => {
     const bookId = c.req.param('bookId');
-    const chapterIndex = Number.parseInt(c.req.param('chapterIndex'), 10);
-    if (!Number.isInteger(chapterIndex) || chapterIndex < 0) {
+    const rawIndex = c.req.param('chapterIndex');
+    if (!/^\d+$/.test(rawIndex)) {
       return c.json({ error: '无效的章节编号' }, 400);
     }
+    const chapterIndex = Number(rawIndex);
     const ok = trainingService.markPreReadingSkipped(bookId, chapterIndex);
     if (!ok) return c.json({ error: '章节不存在' }, 404);
     return c.json({ ok: true });
   });
 
   app.post('/daily/plan', async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as {
-      useAiPassage?: boolean;
-      durationMinutes?: number;
-    };
+    const rawBody = await c.req.json().catch(() => null);
+    const body =
+      rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+        ? (rawBody as { useAiPassage?: unknown; durationMinutes?: unknown })
+        : {};
 
     try {
       const plan = await trainingService.buildDailyWorkout({

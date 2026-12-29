@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   X
 } from 'lucide-react';
 import { usePwaInstall, type PwaState } from '../lib/pwa';
+import { useOverlayLayer } from '../hooks/useOverlayLayer';
 
 function InstallGuideModal({
   open,
@@ -20,25 +21,21 @@ function InstallGuideModal({
   onClose: () => void;
   pwa: PwaState;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  useOverlayLayer(open, onClose, { lockScroll: true });
 
   if (!open || typeof document === 'undefined') return null;
 
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center p-4"
       style={{ backgroundColor: 'rgba(15, 23, 42, 0.45)', backdropFilter: 'blur(4px)' }}
       onClick={onClose}
     >
       <div
-        className="surface-card rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl"
+        role="dialog"
+        aria-modal="true"
+        aria-label="安装应用到桌面指南"
+        className="surface-card rounded-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
@@ -60,7 +57,7 @@ function InstallGuideModal({
             type="button"
             onClick={onClose}
             aria-label="关闭安装引导"
-            className="p-1.5 rounded-lg hover:bg-black/5 text-muted hover:text-primary cursor-pointer"
+            className="min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-lg hover:bg-black/5 text-muted hover:text-primary cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -225,7 +222,7 @@ export function MobileInstallIconButton() {
         onClick={handleClick}
         title="安装到桌面 / 主屏幕"
         aria-label="安装到桌面或主屏幕"
-        className="p-1.5 rounded-lg cursor-pointer transition-colors"
+        className="min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-lg cursor-pointer transition-colors"
         style={{
           backgroundColor: 'var(--accent-soft)',
           color: 'var(--accent-primary)'

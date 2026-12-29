@@ -72,10 +72,17 @@ function ensureDictionaryIndex(): DictionaryIndex {
   const degreeToLemmas = new Map<string, string[]>();
   const ownLemma = new Map<string, string>();
   const ownLemmaIsDegree = new Set<string>();
-  cachedIndex = { entries, inflectionToLemmas, degreeToLemmas, ownLemma, ownLemmaIsDegree };
+  const nextIndex: DictionaryIndex = {
+    entries,
+    inflectionToLemmas,
+    degreeToLemmas,
+    ownLemma,
+    ownLemmaIsDegree
+  };
 
   const assetPath = resolveDictAssetPath();
   if (!assetPath) {
+    cachedIndex = nextIndex;
     return cachedIndex;
   }
 
@@ -146,6 +153,7 @@ function ensureDictionaryIndex(): DictionaryIndex {
     }
   }
 
+  cachedIndex = nextIndex;
   return cachedIndex;
 }
 

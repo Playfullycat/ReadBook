@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useTtsState } from '../lib/tts';
+import { useOverlayLayer } from '../hooks/useOverlayLayer';
 
 export type SyntaxRoleGroup = 'core' | 'modifier' | 'clause' | 'neutral';
 
@@ -151,13 +152,7 @@ export function SentenceDrawer({
     chunkRowRefs.current.clear();
   }, [sentence.id]);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  useOverlayLayer(true, onClose, { lockScroll: true });
 
   const highlightedChunkIdx = hoveredChunkIdx ?? activeChunkIdx;
   const hasChunks = Boolean(activeChunks && activeChunks.length > 0);
@@ -188,11 +183,14 @@ export function SentenceDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-40 bg-black/40 backdrop-blur-[1px] flex justify-end"
+      className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[1px] flex justify-end"
       onClick={onClose}
     >
       <aside
-        className="w-full sm:w-[496px] max-w-full h-full border-l flex flex-col shadow-2xl overflow-hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-label="整句意群与语法解析"
+        className="w-full sm:w-[496px] max-w-full h-dvh border-l flex flex-col shadow-2xl overflow-hidden"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)'
@@ -220,8 +218,9 @@ export function SentenceDrawer({
             <button
               type="button"
               onClick={() => onSpeak(sentence.text, sentenceSpeakId)}
-              title={isPlayingThis ? '停止朗读' : '朗读全句'}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium text-secondary hover:text-primary cursor-pointer transition-colors"
+              aria-label={isPlayingThis ? '停止朗读整句' : '朗读整句'}
+              title={isPlayingThis ? '停止朗读' : '朗读整句'}
+              className="min-w-8 min-h-8 inline-flex items-center justify-center gap-1 px-2.5 rounded-lg border text-xs font-medium text-secondary hover:text-primary cursor-pointer transition-colors"
               style={{
                 borderColor: isPlayingThis ? 'var(--accent-primary)' : 'var(--border-subtle)',
                 backgroundColor: isPlayingThis ? 'var(--accent-soft)' : 'var(--bg-canvas)',
@@ -244,8 +243,9 @@ export function SentenceDrawer({
                 onClose();
                 onEnterManualChunking(sentence.id);
               }}
+              aria-label="手动划分意群"
               title="手动划分意群"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium text-secondary hover:text-primary cursor-pointer transition-colors"
+              className="min-w-8 min-h-8 inline-flex items-center justify-center gap-1 px-2.5 rounded-lg border text-xs font-medium text-secondary hover:text-primary cursor-pointer transition-colors"
               style={{
                 borderColor: 'var(--border-subtle)',
                 backgroundColor: 'var(--bg-canvas)'
@@ -258,8 +258,8 @@ export function SentenceDrawer({
             <button
               type="button"
               onClick={onClose}
-              aria-label="关闭解析抽屉"
-              className="p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
+              aria-label="关闭语法解析抽屉"
+              className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -441,19 +441,6 @@ export function SentenceDrawer({
                 <Layers className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
                 <span>语法主干与长难句拆解</span>
               </h3>
-              {sentence.grammar && (
-                <button
-                  type="button"
-                  disabled={analyzeMutation.isPending}
-                  onClick={triggerDeepAnalysis}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-muted hover:text-primary cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`w-3 h-3 ${analyzeMutation.isPending ? 'animate-spin' : ''}`}
-                  />
-                  <span>重新精讲</span>
-                </button>
-              )}
             </div>
 
             {sentence.grammar ? (
@@ -522,14 +509,14 @@ export function SentenceDrawer({
                   type="button"
                   disabled={analyzeMutation.isPending}
                   onClick={triggerDeepAnalysis}
-                  className="btn-secondary py-1.5 px-3 text-xs shrink-0"
+                  className="btn-primary py-1.5 px-3 text-xs shrink-0"
                 >
                   {analyzeMutation.isPending ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                    <Sparkles className="w-3.5 h-3.5" />
                   )}
-                  <span>深度拆解</span>
+                  <span>AI 深度拆解本句</span>
                 </button>
               </div>
             )}
@@ -721,7 +708,7 @@ export function SentenceDrawer({
         </div>
 
         <footer
-          className="px-5 py-3 border-t flex items-center justify-between gap-3 shrink-0"
+          className="px-5 pt-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t flex items-center justify-between gap-3 shrink-0"
           style={{
             borderColor: 'var(--border-subtle)',
             backgroundColor: 'var(--bg-subtle)'
@@ -732,28 +719,24 @@ export function SentenceDrawer({
               ? metaText
               : hasChunks
                 ? `${sentence.activeChunkSource === 'user' ? '我的切分' : 'AI 切分'} · ${activeChunks?.length ?? 0} 块意群`
-                : '点击右侧按钮生成意群与深度语法解析'}
+                : '尚未生成语法拆解，请在上方触发深度解析'}
           </div>
 
-          <button
-            type="button"
-            disabled={analyzeMutation.isPending}
-            onClick={triggerDeepAnalysis}
-            className="btn-primary py-1.5 px-3.5 text-xs shrink-0"
-          >
-            {analyzeMutation.isPending ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Sparkles className="w-3.5 h-3.5" />
-            )}
-            <span>
-              {sentence.analyzedLevel === 'none'
-                ? 'AI 深度分析'
-                : sentence.grammar
-                  ? '重新深度精讲'
-                  : '补充深度语法'}
-            </span>
-          </button>
+          {sentence.grammar && (
+            <button
+              type="button"
+              disabled={analyzeMutation.isPending}
+              onClick={triggerDeepAnalysis}
+              className="btn-secondary py-1.5 px-3.5 text-xs shrink-0"
+            >
+              {analyzeMutation.isPending ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>重新深度精讲</span>
+            </button>
+          )}
         </footer>
       </aside>
     </div>

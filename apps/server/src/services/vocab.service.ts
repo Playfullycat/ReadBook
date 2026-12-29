@@ -76,6 +76,7 @@ const REVIEW_QUALITY = {
 } as const;
 
 const SIX_HOURS_IN_DAYS = 0.25;
+const MAX_SM2_INTERVAL_DAYS = 3650;
 
 export function computeSm2Schedule(
   current: {
@@ -87,10 +88,22 @@ export function computeSm2Schedule(
   quality: 1 | 2 | 3 | 4,
   now = new Date()
 ): Sm2NextState {
-  let repetitions = current.repetitions;
-  let ease = current.ease;
-  let intervalDays = current.intervalDays;
-  let masteryLevel = current.masteryLevel;
+  let repetitions =
+    Number.isFinite(current.repetitions) && current.repetitions > 0
+      ? Math.floor(current.repetitions)
+      : 0;
+  let ease =
+    Number.isFinite(current.ease) && current.ease >= 1.3
+      ? Math.min(3.0, current.ease)
+      : 2.5;
+  let intervalDays =
+    Number.isFinite(current.intervalDays) && current.intervalDays > 0
+      ? Math.min(MAX_SM2_INTERVAL_DAYS, current.intervalDays)
+      : 1;
+  let masteryLevel =
+    Number.isFinite(current.masteryLevel) && current.masteryLevel >= 0
+      ? Math.min(5, Math.floor(current.masteryLevel))
+      : 0;
 
   if (quality === REVIEW_QUALITY.AGAIN) {
     repetitions = 0;
@@ -100,7 +113,10 @@ export function computeSm2Schedule(
   } else if (quality === REVIEW_QUALITY.HARD) {
     repetitions = Math.max(1, repetitions);
     ease = Math.max(1.3, Number((ease - 0.15).toFixed(2)));
-    intervalDays = Math.max(1, Number((intervalDays * 1.2).toFixed(1)));
+    intervalDays = Math.min(
+      MAX_SM2_INTERVAL_DAYS,
+      Math.max(1, Number((intervalDays * 1.2).toFixed(1)))
+    );
     masteryLevel = Math.min(5, Math.max(1, masteryLevel));
   } else if (quality === REVIEW_QUALITY.GOOD) {
     if (repetitions === 0) {
@@ -108,7 +124,7 @@ export function computeSm2Schedule(
     } else if (repetitions === 1) {
       intervalDays = 6;
     } else {
-      intervalDays = Math.round(intervalDays * ease);
+      intervalDays = Math.min(MAX_SM2_INTERVAL_DAYS, Math.round(intervalDays * ease));
     }
     repetitions += 1;
     masteryLevel = Math.min(5, masteryLevel + 1);
@@ -116,7 +132,10 @@ export function computeSm2Schedule(
     if (repetitions === 0) {
       intervalDays = 4;
     } else {
-      intervalDays = Math.max(4, Math.round(intervalDays * ease * 1.3));
+      intervalDays = Math.min(
+        MAX_SM2_INTERVAL_DAYS,
+        Math.max(4, Math.round(intervalDays * ease * 1.3))
+      );
     }
     repetitions += 1;
     ease = Math.min(3.0, Number((ease + 0.15).toFixed(2)));
@@ -248,6 +267,17 @@ export class VocabService {
   }
 
   createOrUpsertItem(input: CreateVocabItemInput): { item: VocabItemRecord; alreadyExisted: boolean } {
+    const validBookId =
+      input.bookId &&
+      this.dbCtx.db.prepare('SELECT 1 FROM books WHERE id = ?').get(input.bookId)
+        ? input.bookId
+        : null;
+    const validChapterId =
+      input.chapterId &&
+      this.dbCtx.db.prepare('SELECT 1 FROM chapters WHERE id = ?').get(input.chapterId)
+        ? input.chapterId
+        : null;
+
     const normalizedText = input.text.trim().toLowerCase();
     const existing = this.dbCtx.db
       .prepare(
@@ -255,7 +285,7 @@ export class VocabService {
          WHERE LOWER(text) = ? AND COALESCE(book_id, '') = COALESCE(?, '')
          LIMIT 1`
       )
-      .get(normalizedText, input.bookId ?? null) as { id: string } | undefined;
+      .get(normalizedText, validBookId) as { id: string } | undefined;
 
     if (existing) {
       this.dbCtx.db
@@ -296,8 +326,8 @@ export class VocabService {
         input.phonetic?.trim() || '',
         input.note?.trim() || '',
         input.contextSentence?.trim() || '',
-        input.bookId ?? null,
-        input.chapterId ?? null
+        validBookId,
+        validChapterId
       );
 
     return { item: this.getItem(id)!, alreadyExisted: false };

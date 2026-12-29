@@ -356,15 +356,15 @@ export function TrainingPage() {
 
       <div className="grid lg:grid-cols-2 gap-6">
         <section className="surface-card rounded-2xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2">
               <Calendar className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
               <h2 className="text-base font-semibold m-0">近 30 天意群打卡日历</h2>
             </div>
-            <span className="text-[11px] text-muted">深色代表已完成训练</span>
+            <span className="text-[11px] text-muted">高亮色块代表当日已完成训练</span>
           </div>
 
-          <div className="grid grid-cols-10 gap-2">
+          <div className="grid grid-cols-6 sm:grid-cols-10 gap-1.5 sm:gap-2">
             {(ov?.recentDays ?? []).map((cell) => {
               const isToday = cell.dateKey === ov?.todayKey;
               return (
@@ -405,7 +405,7 @@ export function TrainingPage() {
 
       {recentBooks.length > 0 && (
         <section className="surface-card rounded-2xl p-5 space-y-3.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
             <div className="flex items-center gap-2">
               <BookOpen className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
               <h2 className="text-base font-semibold m-0">为在读书籍做阅读前热身</h2>
@@ -470,7 +470,7 @@ export function TrainingPage() {
         {!ov || ov.recentSessions.length === 0 ? (
           <div className="text-xs text-muted py-4">暂无训练记录，点击上方按钮完成第一次意群打卡吧！</div>
         ) : (
-          <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="divide-y divide-[var(--border-subtle)]">
             {ov.recentSessions.map((sess) => (
               <div
                 key={sess.id}

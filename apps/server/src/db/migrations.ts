@@ -191,6 +191,8 @@ export const MIGRATIONS: Migration[] = [
   }
 ];
 
+export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
+
 export function runMigrations(db: DatabaseSync): number {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (

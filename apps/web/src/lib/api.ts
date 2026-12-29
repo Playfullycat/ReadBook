@@ -539,11 +539,15 @@ export const api = {
       notifyIfUnauthorized(401, '/api/backups/test-remote');
       return { ok: false, provider: input?.provider === 's3' ? 's3' : 'webdav', message: '登录会话已过期，请重新登录' };
     }
-    return (await res.json().catch(() => ({
-      ok: false,
-      provider: 'webdav',
-      message: `HTTP ${res.status}`
-    }))) as RemoteTestResult;
+    const raw = (await res.json().catch(() => ({}))) as Partial<RemoteTestResult> & {
+      error?: string;
+    };
+    return {
+      ok: Boolean(raw.ok),
+      provider: raw.provider === 's3' ? 's3' : input?.provider === 's3' ? 's3' : 'webdav',
+      message: raw.message || raw.error || `HTTP ${res.status}`,
+      remoteFilesCount: raw.remoteFilesCount
+    };
   },
   exportLocalBackup: async (encryptionPassword?: string): Promise<{ filename: string; blob: Blob }> => {
     const res = await fetch('/api/backups/local/export', {

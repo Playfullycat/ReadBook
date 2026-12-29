@@ -668,6 +668,14 @@ export function alignChunksToTokens(
       PUNCT_ONLY.test(tokens[end + 1]) &&
       !LEADING_OPEN_PUNCT.test(tokens[end + 1])
     ) {
+      const nextTok = tokens[end + 1];
+      if (nextTok === '"' || nextTok === "'") {
+        let count = 0;
+        for (let i = 0; i <= end; i++) {
+          if (tokens[i] === nextTok) count++;
+        }
+        if (count % 2 === 0) break;
+      }
       end++;
     }
 
@@ -743,6 +751,8 @@ export function alignPhrasesToTokens(
     } else if (
       typeof raw.start === 'number' &&
       typeof raw.end === 'number' &&
+      Number.isInteger(raw.start) &&
+      Number.isInteger(raw.end) &&
       raw.start >= 0 &&
       raw.end > raw.start &&
       raw.end < tokens.length
@@ -841,19 +851,37 @@ export function buildLocalFallbackAnalysis(sentence: SentenceToAnalyze): Analyze
 
   const chunks: SentenceChunk[] = [];
   let start = 0;
+  let straightDoubleQuotesSeen = 0;
 
   for (let i = 0; i < tokens.length - 1; i++) {
-    if (protectedBoundaries.has(i)) continue;
     const tok = tokens[i];
-    const nextNorm = normalizeWord(tokens[i + 1]);
+    if (tok === '"') {
+      straightDoubleQuotesSeen += 1;
+    }
+    if (protectedBoundaries.has(i)) continue;
+    const nextTok = tokens[i + 1];
+    const nextNorm = normalizeWord(nextTok);
     const currentLen = i - start + 1;
 
     const afterComma = (tok === ',' || tok === ';' || tok === ':' || tok === '—') && currentLen >= 2;
     const beforeClause = currentLen >= 3 && SPLIT_BEFORE.has(nextNorm);
 
     if (afterComma || beforeClause) {
-      chunks.push({ start, end: i });
-      start = i + 1;
+      let splitEnd = i;
+      if (
+        afterComma &&
+        splitEnd + 1 < tokens.length - 1 &&
+        (/^[)\]}”’»]+$/.test(tokens[splitEnd + 1]) ||
+          (tokens[splitEnd + 1] === '"' && straightDoubleQuotesSeen % 2 === 1))
+      ) {
+        if (tokens[splitEnd + 1] === '"') {
+          straightDoubleQuotesSeen += 1;
+        }
+        splitEnd += 1;
+        i = splitEnd;
+      }
+      chunks.push({ start, end: splitEnd });
+      start = splitEnd + 1;
     }
   }
 
@@ -1195,7 +1223,7 @@ function isTransientNetworkOrRateError(err: unknown): boolean {
 
 async function withRetry<T>(
   fn: () => Promise<T>,
-  options: { maxGeneralRetries: number; maxTransientRetries?: number }
+  options: { maxGeneralRetries: number; maxTransientRetries?: number; signal?: AbortSignal }
 ): Promise<T> {
   const maxTransient = options.maxTransientRetries ?? 3;
   let generalAttempts = 0;
@@ -1205,7 +1233,7 @@ async function withRetry<T>(
     try {
       return await fn();
     } catch (err) {
-      if (isPermanentAiError(err)) {
+      if (options.signal?.aborted || isPermanentAiError(err)) {
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -1246,6 +1274,7 @@ export async function analyzeSentencesBatchWithAi(params: {
   model: string;
   reasoningEffort?: AiReasoningEffort;
   timeoutMs: number;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   skipKnownPhrases?: string[];
   extraSupplementMatcher?: PhraseSupplementMatcher;
@@ -1276,6 +1305,7 @@ export async function analyzeSentencesBatchWithAi(params: {
           maxTokens,
           timeoutMs: params.timeoutMs,
           responseFormatJson: true,
+          signal: params.signal,
           fetchImpl: params.fetchImpl
         });
 
@@ -1285,11 +1315,12 @@ export async function analyzeSentencesBatchWithAi(params: {
       },
       {
         maxGeneralRetries: sentences.length > 1 ? 0 : 2,
-        maxTransientRetries: 3
+        maxTransientRetries: 3,
+        signal: params.signal
       }
     );
   } catch (err) {
-    if (sentences.length > 1 && isBisectableError(err)) {
+    if (!params.signal?.aborted && sentences.length > 1 && isBisectableError(err)) {
       const mid = Math.ceil(sentences.length / 2);
       const leftMap = await analyzeSentencesBatchWithAi({
         ...params,
@@ -1311,7 +1342,7 @@ export async function analyzeSentencesBatchWithAi(params: {
   const results = new Map<string, AnalyzedSentencePayload>(parsedBatch.matched);
   const { missing } = parsedBatch;
 
-  if (missing.length > 0 && missing.length < sentences.length) {
+  if (missing.length > 0 && missing.length < sentences.length && !params.signal?.aborted) {
     try {
       const retryMap = await analyzeSentencesBatchWithAi({
         ...params,

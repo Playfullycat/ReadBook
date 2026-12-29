@@ -20,6 +20,63 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 
+const CLOSING_TRAILING_PUNCT = /^[.,!?;:%)\]}”’»…—]+$/;
+const OPENING_PUNCT = /^[(\[{“‘«]+$/;
+
+function countQuoteBefore(tokens: string[], quote: string, endExclusive: number): number {
+  let count = 0;
+  for (let i = 0; i < endExclusive; i++) {
+    if (tokens[i] === quote) count++;
+  }
+  return count;
+}
+
+export function isForbiddenSplitSlot(tokens: string[], splitAfter: number): boolean {
+  if (splitAfter < 0 || splitAfter >= tokens.length - 1) return true;
+  const current = tokens[splitAfter];
+  const next = tokens[splitAfter + 1];
+
+  if (CLOSING_TRAILING_PUNCT.test(next)) return true;
+  if ((next === '"' || next === "'") && countQuoteBefore(tokens, next, splitAfter + 1) % 2 === 1) {
+    return true;
+  }
+
+  if (OPENING_PUNCT.test(current)) return true;
+  if ((current === '"' || current === "'") && countQuoteBefore(tokens, current, splitAfter) % 2 === 0) {
+    return true;
+  }
+
+  return false;
+}
+
+export function filterValidSplits(tokens: string[], splits: number[]): number[] {
+  return splits.filter((idx) => !isForbiddenSplitSlot(tokens, idx));
+}
+
+export interface GluedTokenUnit {
+  text: string;
+  endIndex: number;
+  allowSplitAfter: boolean;
+}
+
+export function groupGluedTokens(tokens: string[]): GluedTokenUnit[] {
+  const units: GluedTokenUnit[] = [];
+  let start = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const isLast = i === tokens.length - 1;
+    const allowSplitAfter = !isLast && !isForbiddenSplitSlot(tokens, i);
+    if (isLast || allowSplitAfter) {
+      units.push({
+        text: joinTokens(tokens.slice(start, i + 1)),
+        endIndex: i,
+        allowSplitAfter
+      });
+      start = i + 1;
+    }
+  }
+  return units;
+}
+
 interface ManualChunkEditorProps {
   sentence: SentenceRecord;
   onSaved: () => void;
@@ -29,50 +86,71 @@ interface ManualChunkEditorProps {
 export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEditorProps) {
   const initialSplits = useMemo(() => {
     if (sentence.userChunks && sentence.userChunks.length > 0) {
-      return chunksToSplitIndices(sentence.userChunks);
+      return filterValidSplits(sentence.tokens, chunksToSplitIndices(sentence.userChunks));
     }
     return [];
-  }, [sentence.userChunks]);
+  }, [sentence.tokens, sentence.userChunks]);
 
   const [trackedSentenceId, setTrackedSentenceId] = useState(sentence.id);
   const [splits, setSplits] = useState<number[]>(initialSplits);
   const [showAiCompare, setShowAiCompare] = useState(false);
   const [critique, setCritique] = useState<ChunkCritiqueResponse | null>(null);
   const [saveToast, setSaveToast] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   if (trackedSentenceId !== sentence.id) {
     setTrackedSentenceId(sentence.id);
     setSplits(initialSplits);
     setCritique(null);
     setSaveToast(null);
+    setActionError(null);
   }
 
   const saveMutation = useMutation({
-    mutationFn: (nextSplits: number[]) => api.saveUserChunks(sentence.id, nextSplits),
+    mutationFn: (nextSplits: number[]) =>
+      api.saveUserChunks(sentence.id, filterValidSplits(sentence.tokens, nextSplits)),
+    onMutate: () => setActionError(null),
     onSuccess: () => {
+      setActionError(null);
       setSaveToast('已保存为我的意群切分');
       setTimeout(() => setSaveToast(null), 2500);
       onSaved();
+    },
+    onError: (err) => {
+      setSaveToast(null);
+      setActionError(err instanceof Error ? err.message : '保存意群切分失败');
     }
   });
 
   const resetMutation = useMutation({
     mutationFn: () => api.switchChunkSource(sentence.id, 'ai', true),
+    onMutate: () => setActionError(null),
     onSuccess: () => {
+      setActionError(null);
       setSplits([]);
       setCritique(null);
       setSaveToast('已恢复为 AI 切分');
       setTimeout(() => setSaveToast(null), 2500);
       onSaved();
+    },
+    onError: (err) => {
+      setSaveToast(null);
+      setActionError(err instanceof Error ? err.message : '恢复 AI 切分失败');
     }
   });
 
   const critiqueMutation = useMutation({
-    mutationFn: (draftSplits: number[]) => api.critiqueUserChunks(sentence.id, draftSplits),
+    mutationFn: (draftSplits: number[]) =>
+      api.critiqueUserChunks(sentence.id, filterValidSplits(sentence.tokens, draftSplits)),
+    onMutate: () => setActionError(null),
     onSuccess: (res) => {
+      setActionError(null);
       setCritique(res);
       setShowAiCompare(true);
       onSaved();
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : 'AI 点评请求失败');
     }
   });
 
@@ -93,6 +171,7 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
   }, [critique]);
 
   const toggleSplitAfter = (tokenIdx: number) => {
+    if (isForbiddenSplitSlot(sentence.tokens, tokenIdx)) return;
     setCritique(null);
     setSplits((prev) =>
       prev.includes(tokenIdx)
@@ -102,8 +181,8 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
   };
 
   const userPreviewChunks = useMemo(
-    () => splitIndicesToChunks(sentence.tokens.length, splits),
-    [sentence.tokens.length, splits]
+    () => splitIndicesToChunks(sentence.tokens.length, filterValidSplits(sentence.tokens, splits)),
+    [sentence.tokens, splits]
   );
 
   const aiReferenceChunks = critique?.sentence.aiChunks ?? sentence.aiChunks;
@@ -117,7 +196,6 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
       }}
       onClick={(e) => e.stopPropagation()}
     >
-      {/* Header */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: 'var(--accent-primary)' }}>
           <Scissors className="w-4 h-4" />
@@ -126,14 +204,13 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
         <button
           type="button"
           onClick={onClose}
-          className="p-1 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
+          className="min-w-8 min-h-8 flex items-center justify-center rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
           aria-label="退出此句编辑"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      {/* Interactive Token + Clickable Gap Strip */}
       <div
         className="rounded-xl p-4 border font-reading-serif text-lg sm:text-xl leading-loose flex flex-wrap items-center gap-y-2"
         style={{
@@ -141,9 +218,10 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
           borderColor: 'var(--border-subtle)'
         }}
       >
-        {sentence.tokens.map((tok, idx) => {
-          const isLast = idx === sentence.tokens.length - 1;
-          const activeSplit = splitSet.has(idx);
+        {groupGluedTokens(sentence.tokens).map((unit) => {
+          const idx = unit.endIndex;
+          const allowSplit = unit.allowSplitAfter;
+          const activeSplit = allowSplit && splitSet.has(idx);
           const diff = diffByBoundary.get(idx);
 
           let gapBg = 'transparent';
@@ -164,19 +242,20 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
               gapColor = 'var(--accent-primary)';
               gapLabel = '/';
             }
-          } else if (showAiCompare && aiSplitSet.has(idx)) {
+          } else if (allowSplit && showAiCompare && aiSplitSet.has(idx)) {
             gapBg = 'rgba(217, 119, 6, 0.12)';
             gapColor = 'var(--tone-warn)';
             gapLabel = '┆';
           }
 
           return (
-            <span key={idx} className="inline-flex items-center">
-              <span className="px-0.5 select-none">{tok}</span>
-              {!isLast && (
+            <span key={idx} className="inline-flex items-center whitespace-nowrap">
+              <span className="px-0.5 select-none">{unit.text}</span>
+              {allowSplit && (
                 <button
                   type="button"
                   onClick={() => toggleSplitAfter(idx)}
+                  aria-label="切换意群切分点"
                   title={
                     diff?.status === 'breaks_phrase'
                       ? `警告：此处拆散了词组 "${diff.brokenPhrase}"（点击取消分隔）`
@@ -184,7 +263,7 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
                         ? '点击取消此处分隔符'
                         : '点击在此处添加意群分隔符 /'
                   }
-                  className="mx-0.5 min-w-[22px] h-7 rounded-md font-sans text-sm font-bold flex items-center justify-center cursor-pointer transition-colors duration-150 hover:bg-teal-700/15"
+                  className="mx-0.5 min-w-7 h-8 rounded-md font-sans text-sm font-bold flex items-center justify-center cursor-pointer transition-colors duration-150 hover:bg-teal-700/15"
                   style={{
                     backgroundColor: gapBg,
                     color: gapColor
@@ -198,7 +277,6 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
         })}
       </div>
 
-      {/* Action Controls */}
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
@@ -271,7 +349,13 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
         )}
       </div>
 
-      {/* Side-by-Side / Stacked Comparison */}
+      {actionError && (
+        <div className="rounded-xl px-3 py-2 border border-red-500/30 bg-red-500/10 text-red-600 text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span className="break-words">{actionError}</span>
+        </div>
+      )}
+
       {showAiCompare && aiReferenceChunks && (
         <div
           className="rounded-xl p-3.5 border space-y-2 text-xs"
@@ -306,7 +390,6 @@ export function ManualChunkEditor({ sentence, onSaved, onClose }: ManualChunkEdi
         </div>
       )}
 
-      {/* AI Critique Feedback Card */}
       {critique && (
         <div
           className="rounded-xl p-4 border space-y-3 text-xs"

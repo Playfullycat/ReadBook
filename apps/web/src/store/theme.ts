@@ -19,6 +19,10 @@ function applyDocumentTheme(theme: ReaderTheme): void {
   if (meta) {
     meta.setAttribute('content', THEME_WINDOW_COLORS[theme]);
   }
+  const appleStatusMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+  if (appleStatusMeta) {
+    appleStatusMeta.setAttribute('content', theme === 'dark' ? 'black-translucent' : 'default');
+  }
 }
 
 function readInitialTheme(): ReaderTheme {
@@ -28,9 +32,7 @@ function readInitialTheme(): ReaderTheme {
       applyDocumentTheme(saved);
       return saved;
     }
-  } catch {
-    // Ignore storage errors
-  }
+  } catch {}
   applyDocumentTheme('sepia');
   return 'sepia';
 }
@@ -41,9 +43,7 @@ export const useThemeStore = create<ThemeStore>((set) => ({
     applyDocumentTheme(theme);
     try {
       localStorage.setItem('readbook_theme', theme);
-    } catch {
-      // Ignore storage errors
-    }
+    } catch {}
     set({ theme });
   }
 }));

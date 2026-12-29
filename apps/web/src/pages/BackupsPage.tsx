@@ -37,6 +37,25 @@ const CRON_PRESETS = [
   { label: '每周日凌晨 3:00', expr: '0 3 * * 0' }
 ];
 
+function backupConfigFp(fields: {
+  provider: 'none' | 'webdav' | 's3';
+  scheduleEnabled: boolean;
+  cronExpression: string;
+  retentionCount: number;
+  encryptBackups: boolean;
+  davUrl: string;
+  davUser: string;
+  davPath: string;
+  s3Endpoint: string;
+  s3Region: string;
+  s3Bucket: string;
+  s3Prefix: string;
+  s3AccessKey: string;
+  s3ForcePathStyle: boolean;
+}): string {
+  return JSON.stringify(fields);
+}
+
 export function BackupsPage() {
   const queryClient = useQueryClient();
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
@@ -46,6 +65,7 @@ export function BackupsPage() {
   const [localExporting, setLocalExporting] = useState(false);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [restorePass, setRestorePass] = useState('');
+  const [confirmLocalRestore, setConfirmLocalRestore] = useState(false);
   const [localFeedback, setLocalFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Remote Config Form state
@@ -74,6 +94,7 @@ export function BackupsPage() {
   const [remoteTestResult, setRemoteTestResult] = useState<RemoteTestResult | null>(null);
   const [remoteFeedback, setRemoteFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [confirmRestoreRemote, setConfirmRestoreRemote] = useState<string | null>(null);
+  const [confirmDeleteRemote, setConfirmDeleteRemote] = useState<string | null>(null);
   const [remoteRestorePass, setRemoteRestorePass] = useState('');
 
   const statusQuery = useQuery({
@@ -88,23 +109,87 @@ export function BackupsPage() {
     retry: false
   });
 
+  const syncedConfigRef = useRef('');
+  const configFormRef = useRef({
+    provider,
+    scheduleEnabled,
+    cronExpression,
+    retentionCount,
+    encryptBackups,
+    davUrl,
+    davUser,
+    davPath,
+    s3Endpoint,
+    s3Region,
+    s3Bucket,
+    s3Prefix,
+    s3AccessKey,
+    s3ForcePathStyle
+  });
+  configFormRef.current = {
+    provider,
+    scheduleEnabled,
+    cronExpression,
+    retentionCount,
+    encryptBackups,
+    davUrl,
+    davUser,
+    davPath,
+    s3Endpoint,
+    s3Region,
+    s3Bucket,
+    s3Prefix,
+    s3AccessKey,
+    s3ForcePathStyle
+  };
+  const hasSecretDraftRef = useRef(false);
+  hasSecretDraftRef.current = Boolean(
+    davPassInput || s3SecretInput || encryptionPasswordInput
+  );
+
   useEffect(() => {
     const cfg = statusQuery.data?.config;
     if (!cfg) return;
-    setProvider(cfg.provider);
-    setScheduleEnabled(cfg.scheduleEnabled);
-    setCronExpression(cfg.cronExpression);
-    setRetentionCount(cfg.retentionCount);
-    setEncryptBackups(cfg.encryptBackups);
-    setDavUrl(cfg.webdav.url);
-    setDavUser(cfg.webdav.username);
-    setDavPath(cfg.webdav.remotePath);
-    setS3Endpoint(cfg.s3.endpoint);
-    setS3Region(cfg.s3.region);
-    setS3Bucket(cfg.s3.bucket);
-    setS3Prefix(cfg.s3.prefix);
-    setS3AccessKey(cfg.s3.accessKeyId);
-    setS3ForcePathStyle(cfg.s3.forcePathStyle);
+    const serverFields = {
+      provider: cfg.provider,
+      scheduleEnabled: cfg.scheduleEnabled,
+      cronExpression: cfg.cronExpression,
+      retentionCount: cfg.retentionCount,
+      encryptBackups: cfg.encryptBackups,
+      davUrl: cfg.webdav.url,
+      davUser: cfg.webdav.username,
+      davPath: cfg.webdav.remotePath,
+      s3Endpoint: cfg.s3.endpoint,
+      s3Region: cfg.s3.region,
+      s3Bucket: cfg.s3.bucket,
+      s3Prefix: cfg.s3.prefix,
+      s3AccessKey: cfg.s3.accessKeyId,
+      s3ForcePathStyle: cfg.s3.forcePathStyle
+    };
+    const serverFp = backupConfigFp(serverFields);
+    const currentFp = backupConfigFp(configFormRef.current);
+    if (
+      syncedConfigRef.current === '' ||
+      (serverFp !== syncedConfigRef.current &&
+        currentFp === syncedConfigRef.current &&
+        !hasSecretDraftRef.current)
+    ) {
+      syncedConfigRef.current = serverFp;
+      setProvider(serverFields.provider);
+      setScheduleEnabled(serverFields.scheduleEnabled);
+      setCronExpression(serverFields.cronExpression);
+      setRetentionCount(serverFields.retentionCount);
+      setEncryptBackups(serverFields.encryptBackups);
+      setDavUrl(serverFields.davUrl);
+      setDavUser(serverFields.davUser);
+      setDavPath(serverFields.davPath);
+      setS3Endpoint(serverFields.s3Endpoint);
+      setS3Region(serverFields.s3Region);
+      setS3Bucket(serverFields.s3Bucket);
+      setS3Prefix(serverFields.s3Prefix);
+      setS3AccessKey(serverFields.s3AccessKey);
+      setS3ForcePathStyle(serverFields.s3ForcePathStyle);
+    }
   }, [statusQuery.data]);
 
   const buildConfigPayload = (): BackupConfigUpdateInput => ({
@@ -142,6 +227,38 @@ export function BackupsPage() {
   const saveConfigMutation = useMutation({
     mutationFn: api.updateBackupConfig,
     onSuccess: (res) => {
+      const cfg = res.config;
+      const savedFields = {
+        provider: cfg.provider,
+        scheduleEnabled: cfg.scheduleEnabled,
+        cronExpression: cfg.cronExpression,
+        retentionCount: cfg.retentionCount,
+        encryptBackups: cfg.encryptBackups,
+        davUrl: cfg.webdav.url,
+        davUser: cfg.webdav.username,
+        davPath: cfg.webdav.remotePath,
+        s3Endpoint: cfg.s3.endpoint,
+        s3Region: cfg.s3.region,
+        s3Bucket: cfg.s3.bucket,
+        s3Prefix: cfg.s3.prefix,
+        s3AccessKey: cfg.s3.accessKeyId,
+        s3ForcePathStyle: cfg.s3.forcePathStyle
+      };
+      syncedConfigRef.current = backupConfigFp(savedFields);
+      setProvider(savedFields.provider);
+      setScheduleEnabled(savedFields.scheduleEnabled);
+      setCronExpression(savedFields.cronExpression);
+      setRetentionCount(savedFields.retentionCount);
+      setEncryptBackups(savedFields.encryptBackups);
+      setDavUrl(savedFields.davUrl);
+      setDavUser(savedFields.davUser);
+      setDavPath(savedFields.davPath);
+      setS3Endpoint(savedFields.s3Endpoint);
+      setS3Region(savedFields.s3Region);
+      setS3Bucket(savedFields.s3Bucket);
+      setS3Prefix(savedFields.s3Prefix);
+      setS3AccessKey(savedFields.s3AccessKey);
+      setS3ForcePathStyle(savedFields.s3ForcePathStyle);
       queryClient.setQueryData(['backup-status'], res.status);
       setDavPassInput('');
       setS3SecretInput('');
@@ -163,6 +280,13 @@ export function BackupsPage() {
     mutationFn: () => api.testRemoteBackup(buildConfigPayload()),
     onSuccess: (res) => {
       setRemoteTestResult(res);
+    },
+    onError: (err) => {
+      setRemoteTestResult({
+        ok: false,
+        provider: provider === 's3' ? 's3' : 'webdav',
+        message: err instanceof Error ? err.message : '测试远程连接失败'
+      });
     }
   });
 
@@ -190,11 +314,13 @@ export function BackupsPage() {
     mutationFn: ({ file, password }: { file: File; password?: string }) =>
       api.restoreLocalBackup(file, password),
     onSuccess: (res) => {
+      setConfirmLocalRestore(false);
       setRestoreFile(null);
       setRestorePass('');
       invalidateEverythingAfterRestore(res, '本地备份');
     },
     onError: (err) => {
+      setConfirmLocalRestore(false);
       setLocalFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : '恢复失败'
@@ -224,7 +350,15 @@ export function BackupsPage() {
   const deleteRemoteMutation = useMutation({
     mutationFn: api.deleteRemoteBackup,
     onSuccess: () => {
+      setConfirmDeleteRemote(null);
       queryClient.invalidateQueries({ queryKey: ['remote-backups'] });
+    },
+    onError: (err) => {
+      setConfirmDeleteRemote(null);
+      setRemoteFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : '删除远程备份失败'
+      });
     }
   });
 
@@ -323,7 +457,7 @@ export function BackupsPage() {
       </div>
 
       {/* Section 1: Local Backup & Restore */}
-      <section className="surface-card rounded-2xl p-6 space-y-5">
+      <section className="surface-card rounded-2xl p-4 sm:p-6 space-y-5">
         <div className="flex items-center gap-3">
           <div
             className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
@@ -390,7 +524,10 @@ export function BackupsPage() {
               type="file"
               accept=".zip,.rdbak"
               className="hidden"
-              onChange={(e) => setRestoreFile(e.target.files?.[0] ?? null)}
+              onChange={(e) => {
+                setConfirmLocalRestore(false);
+                setRestoreFile(e.target.files?.[0] ?? null);
+              }}
             />
             <button
               type="button"
@@ -405,29 +542,65 @@ export function BackupsPage() {
 
             <input
               type="password"
+              aria-label="备份解密密码"
               value={restorePass}
               onChange={(e) => setRestorePass(e.target.value)}
               placeholder="若为加密 .rdbak 备份，请填写解密密码"
               className="input-editorial py-1.5 text-xs"
             />
 
-            <button
-              type="button"
-              disabled={!restoreFile || restoreLocalMutation.isPending}
-              onClick={() => {
-                if (!restoreFile) return;
-                setLocalFeedback(null);
-                restoreLocalMutation.mutate({ file: restoreFile, password: restorePass });
-              }}
-              className="btn-secondary w-full"
-            >
-              {restoreLocalMutation.isPending ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Upload className="w-4 h-4" />
-              )}
-              <span>校验并覆盖恢复（自动留存回滚点）</span>
-            </button>
+            {confirmLocalRestore && restoreFile ? (
+              <div
+                className="rounded-xl p-3 border space-y-2.5 text-xs"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--tone-danger)'
+                }}
+              >
+                <div className="leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+                  恢复将覆盖当前本地书库、阅读进度与词组记录，确认继续？
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={restoreLocalMutation.isPending}
+                    onClick={() => {
+                      setLocalFeedback(null);
+                      restoreLocalMutation.mutate({ file: restoreFile, password: restorePass });
+                    }}
+                    className="btn-primary py-1.5 px-3 text-xs"
+                  >
+                    {restoreLocalMutation.isPending ? '恢复中...' : '确认覆盖恢复'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={restoreLocalMutation.isPending}
+                    onClick={() => setConfirmLocalRestore(false)}
+                    className="btn-secondary py-1.5 px-3 text-xs"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={!restoreFile || restoreLocalMutation.isPending}
+                onClick={() => {
+                  if (!restoreFile) return;
+                  setLocalFeedback(null);
+                  setConfirmLocalRestore(true);
+                }}
+                className="btn-secondary w-full"
+              >
+                {restoreLocalMutation.isPending ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Upload className="w-4 h-4" />
+                )}
+                <span>校验并覆盖恢复（自动留存回滚点）</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -450,7 +623,7 @@ export function BackupsPage() {
       </section>
 
       {/* Section 2: Remote Backup Settings (WebDAV / S3) */}
-      <section className="surface-card rounded-2xl p-6 space-y-5">
+      <section className="surface-card rounded-2xl p-4 sm:p-6 space-y-5">
         <div className="flex items-center gap-3">
           <div
             className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
@@ -719,6 +892,7 @@ export function BackupsPage() {
                   <div className="space-y-1">
                     <input
                       type="password"
+                      aria-label="远程备份加密密码"
                       value={encryptionPasswordInput}
                       onChange={(e) => setEncryptionPasswordInput(e.target.value)}
                       placeholder={
@@ -885,8 +1059,8 @@ export function BackupsPage() {
 
       {/* Section 3: Remote Backup Versions Browser & One-Click Restore */}
       {savedCfg && savedCfg.provider !== 'none' && (
-        <section className="surface-card rounded-2xl p-6 space-y-4">
-          <div className="flex items-center justify-between gap-3">
+        <section className="surface-card rounded-2xl p-4 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-semibold m-0">
                 远程历史备份版本（{savedCfg.provider.toUpperCase()}）
@@ -915,9 +1089,10 @@ export function BackupsPage() {
               远程目录暂无 ReadBook 备份文件，点击上方「立即远程备份一次」即可上传首份快照。
             </div>
           ) : (
-            <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="divide-y divide-[var(--border-subtle)]">
               {remoteListQuery.data!.files.map((file) => {
                 const isConfirming = confirmRestoreRemote === file.filename;
+                const isConfirmingDelete = confirmDeleteRemote === file.filename;
                 return (
                   <div key={file.filename} className="py-3 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -934,51 +1109,82 @@ export function BackupsPage() {
                         <span className="text-muted shrink-0">{formatBytes(file.sizeBytes)}</span>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
                         <span className="text-[11px] text-muted hidden sm:inline">
                           {new Date(file.lastModified).toLocaleString()}
                         </span>
                         <button
                           type="button"
-                          onClick={() =>
-                            setConfirmRestoreRemote(isConfirming ? null : file.filename)
-                          }
-                          className="btn-secondary py-1 px-2.5 text-xs"
+                          onClick={() => {
+                            setConfirmDeleteRemote(null);
+                            setRemoteRestorePass('');
+                            setConfirmRestoreRemote(isConfirming ? null : file.filename);
+                          }}
+                          className="btn-secondary min-h-8 py-1 px-2.5 text-xs"
                         >
                           <RotateCcw className="w-3 h-3" />
                           <span>从此版本恢复</span>
                         </button>
-                        <button
-                          type="button"
-                          disabled={deleteRemoteMutation.isPending}
-                          onClick={() => deleteRemoteMutation.mutate(file.filename)}
-                          title="删除此远程备份"
-                          className="p-1.5 rounded-lg text-muted hover:text-red-600 hover:bg-red-500/10 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {isConfirmingDelete ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={deleteRemoteMutation.isPending}
+                              onClick={() => {
+                                setRemoteFeedback(null);
+                                deleteRemoteMutation.mutate(file.filename);
+                              }}
+                              className="min-h-8 px-2 py-1 rounded-lg text-xs font-semibold hover:bg-red-500/10 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                              style={{ color: 'var(--tone-danger)' }}
+                            >
+                              {deleteRemoteMutation.isPending ? '删除中...' : '确认删除'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteRemote(null)}
+                              className="min-h-8 px-2 py-1 rounded-lg text-xs text-muted hover:text-primary hover:bg-black/5 cursor-pointer whitespace-nowrap"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={deleteRemoteMutation.isPending}
+                            onClick={() => {
+                              setConfirmRestoreRemote(null);
+                              setConfirmDeleteRemote(file.filename);
+                            }}
+                            title="删除此远程备份"
+                            aria-label={`删除远程备份 ${file.filename}`}
+                            className="min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-lg text-muted hover:text-red-600 hover:bg-red-500/10 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
 
                     {isConfirming && (
                       <div
-                        className="rounded-xl p-3 border flex flex-wrap items-center justify-between gap-2 text-xs"
+                        className="rounded-xl p-3 border flex flex-wrap items-center justify-between gap-2.5 text-xs"
                         style={{
                           backgroundColor: 'var(--bg-canvas)',
-                          borderColor: 'var(--accent-primary)'
+                          borderColor: 'var(--tone-danger)'
                         }}
                       >
-                        <span className="text-secondary">
-                          确认从 <strong>{file.filename}</strong> 覆盖恢复当前数据库？
+                        <span className="text-secondary leading-relaxed min-w-0">
+                          从 <strong className="break-all">{file.filename}</strong> 恢复将覆盖当前本地书库、阅读进度与词组记录，确认继续？
                         </span>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                           {file.encrypted && (
                             <input
                               type="password"
+                              aria-label="远程备份解密密码"
                               value={remoteRestorePass}
                               onChange={(e) => setRemoteRestorePass(e.target.value)}
                               placeholder="解密密码（留空用已保存密码）"
-                              className="input-editorial py-1 text-xs w-48"
+                              className="input-editorial py-1 text-xs w-full sm:w-48"
                             />
                           )}
                           <button
@@ -990,9 +1196,17 @@ export function BackupsPage() {
                                 encryptionPassword: remoteRestorePass.trim() || undefined
                               })
                             }
-                            className="btn-primary py-1 px-3 text-xs"
+                            className="btn-primary min-h-8 py-1 px-3 text-xs whitespace-nowrap"
                           >
-                            {restoreRemoteMutation.isPending ? '恢复中...' : '确认恢复'}
+                            {restoreRemoteMutation.isPending ? '恢复中...' : '确认覆盖恢复'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={restoreRemoteMutation.isPending}
+                            onClick={() => setConfirmRestoreRemote(null)}
+                            className="btn-secondary min-h-8 py-1 px-3 text-xs whitespace-nowrap"
+                          >
+                            取消
                           </button>
                         </div>
                       </div>
@@ -1006,12 +1220,12 @@ export function BackupsPage() {
       )}
 
       {/* Section 4: Backup History Audit Log */}
-      <section className="surface-card rounded-2xl p-6 space-y-3.5">
+      <section className="surface-card rounded-2xl p-4 sm:p-6 space-y-3.5">
         <h2 className="text-base font-semibold m-0">最近备份记录</h2>
         {!status || status.records.length === 0 ? (
           <div className="text-xs text-muted py-3">暂无备份记录。</div>
         ) : (
-          <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="divide-y divide-[var(--border-subtle)]">
             {status.records.map((rec) => (
               <div
                 key={rec.id}
@@ -1019,7 +1233,7 @@ export function BackupsPage() {
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <span
-                    className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase"
+                    className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase whitespace-nowrap shrink-0"
                     style={{
                       backgroundColor:
                         rec.status === 'success' ? 'var(--accent-soft)' : 'rgba(239,68,68,0.12)',

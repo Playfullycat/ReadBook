@@ -25,8 +25,16 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useTtsPlayer } from '../lib/tts';
+import { useOverlayLayer } from '../hooks/useOverlayLayer';
+import { filterValidSplits, groupGluedTokens, isForbiddenSplitSlot } from './ManualChunkEditor';
 
 type StageKey = 'phrases' | 'slash' | 'pacer' | 'summary';
+
+const COMPACT_STAGE_LABELS: Record<Exclude<StageKey, 'summary'>, string> = {
+  phrases: '1/3 核心词组',
+  slash: '2/3 意群切分',
+  pacer: '3/3 节奏视读'
+};
 
 interface SlashResult {
   score: number;
@@ -73,19 +81,16 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
     plan.phrases.length > 0 ? 'phrases' : plan.slashItems.length > 0 ? 'slash' : 'pacer';
   const [stage, setStage] = useState<StageKey>(initialStage);
 
-  // Stage 1: Phrase Flash state
   const [phraseIdx, setPhraseIdx] = useState(0);
   const [phraseRevealed, setPhraseRevealed] = useState(false);
   const [phrasesReviewed, setPhrasesReviewed] = useState(0);
   const [savedPhrases, setSavedPhrases] = useState<Set<string>>(new Set());
 
-  // Stage 2: Chunk Slashing Drill state
   const [slashIdx, setSlashIdx] = useState(0);
   const [userSplits, setUserSplits] = useState<number[]>([]);
   const [slashResult, setSlashResult] = useState<SlashResult | null>(null);
   const [slashScores, setSlashScores] = useState<number[]>([]);
 
-  // Stage 3: Chunk Pacer state
   const [wpm, setWpm] = useState(200);
   const [pacerIdx, setPacerIdx] = useState(0);
   const [pacerRunning, setPacerRunning] = useState(false);
@@ -93,7 +98,6 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
   const [showPacerGloss, setShowPacerGloss] = useState(false);
   const [speakPacer, setSpeakPacer] = useState(false);
 
-  // Summary state
   const [savedOverview, setSavedOverview] = useState<DailyTrainingOverview | null>(null);
   const completedSentRef = useRef(false);
 
@@ -140,18 +144,34 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
   });
 
   const tts = useTtsPlayer();
+  const ttsSpeakRef = useRef(tts.speak);
+  const ttsStopRef = useRef(tts.stop);
+  const prevSpeakPacerRef = useRef(speakPacer);
+
+  useEffect(() => {
+    ttsSpeakRef.current = tts.speak;
+    ttsStopRef.current = tts.stop;
+  }, [tts.speak, tts.stop]);
+
+  useOverlayLayer(true, onClose, { lockScroll: true });
 
   const speak = (text: string, rate?: number) => {
-    tts.speak(text, {
+    ttsSpeakRef.current(text, {
       speedOverride: rate,
       toggle: rate === undefined
     });
   };
 
-  // Chunk Pacer timer engine
+  useEffect(() => {
+    if (prevSpeakPacerRef.current && !speakPacer) {
+      ttsStopRef.current();
+    }
+    prevSpeakPacerRef.current = speakPacer;
+  }, [speakPacer]);
+
   useEffect(() => {
     if (stage !== 'pacer' || !pacerRunning) {
-      if (speakPacer) tts.stop();
+      if (speakPacer) ttsStopRef.current();
       return;
     }
     const chunks = plan.pacer.chunks;
@@ -163,7 +183,7 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
 
     const activeChunk = chunks[pacerIdx];
     if (speakPacer) {
-      tts.speak(activeChunk.text, {
+      ttsSpeakRef.current(activeChunk.text, {
         speedOverride: Math.min(1.5, Math.max(0.8, wpm / 190)),
         toggle: false
       });
@@ -182,19 +202,13 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
     }, delayMs);
 
     return () => window.clearTimeout(timer);
-  }, [stage, pacerRunning, pacerIdx, wpm, plan.pacer.chunks, speakPacer, tts.speak]);
+  }, [stage, pacerRunning, pacerIdx, wpm, plan.pacer.chunks, speakPacer]);
 
-  // Cleanup TTS playback on unmount & Escape key dismiss
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      tts.stop();
+      ttsStopRef.current();
     };
-  }, [onClose, tts.stop]);
+  }, []);
 
   const avgSlashAccuracy = useMemo(() => {
     if (slashScores.length === 0) return 0;
@@ -252,7 +266,6 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
     return m;
   }, [slashResult]);
 
-  // Group pacer chunks into paragraphs for clean editorial layout
   const pacerParagraphs = useMemo(() => {
     const groups: Array<Array<{ chunk: WorkoutPlan['pacer']['chunks'][number]; globalIdx: number }>> = [];
     let current: Array<{ chunk: WorkoutPlan['pacer']['chunks'][number]; globalIdx: number }> = [];
@@ -274,12 +287,14 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
   ];
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[3px] flex items-center justify-center p-3 sm:p-5">
+    <div className="fixed inset-0 z-[60] bg-black/55 backdrop-blur-[3px] flex items-center justify-center p-3 sm:p-5 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
       <div
-        className="surface-card rounded-3xl w-full max-w-3xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-label="读前意群热身训练"
+        className="surface-card rounded-3xl w-full max-w-3xl max-h-[92dvh] flex flex-col shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Top Modal Header + Stepper */}
         <div
           className="px-5 sm:px-6 py-4 border-b flex items-center justify-between gap-3 shrink-0"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-subtle)' }}
@@ -292,7 +307,16 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
             <p className="text-[11px] text-muted truncate m-0 mt-0.5">{plan.subtitle}</p>
           </div>
 
-          <div className="hidden md:flex items-center gap-1.5">
+          {stage !== 'summary' && (
+            <span
+              className="md:hidden px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0"
+              style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-primary)' }}
+            >
+              {COMPACT_STAGE_LABELS[stage]}
+            </span>
+          )}
+
+          <div className="hidden md:flex items-center gap-1.5 shrink-0">
             {STEPS.map((st) => {
               const active = stage === st.key;
               return (
@@ -306,7 +330,7 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                     setPacerRunning(false);
                     setStage(st.key);
                   }}
-                  className="px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer transition-colors"
+                  className="px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0"
                   style={
                     active
                       ? { backgroundColor: 'var(--accent-primary)', color: 'var(--accent-contrast)' }
@@ -322,16 +346,14 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭训练窗口"
-            className="p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer shrink-0"
+            aria-label="关闭热身弹窗"
+            className="min-w-8 min-h-8 flex items-center justify-center rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Main Body */}
-        <div className="flex-1 overflow-y-auto p-5 sm:p-7">
-          {/* STAGE 1: Phrase Flash */}
+        <div className="flex-1 overflow-y-auto px-5 pt-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-7 sm:pt-7 sm:pb-[max(1.75rem,env(safe-area-inset-bottom))]">
           {stage === 'phrases' && currentPhrase && (
             <div className="max-w-xl mx-auto space-y-5">
               <div className="flex items-center justify-between text-xs text-muted">
@@ -491,12 +513,11 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
             </div>
           )}
 
-          {/* STAGE 2: Active Chunk Slashing */}
           {stage === 'slash' && currentSlash && (
             <div className="space-y-5">
-              <div className="flex items-center justify-between text-xs text-muted">
-                <div className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--accent-primary)' }}>
-                  <Scissors className="w-4 h-4" />
+              <div className="flex items-center justify-between gap-2 text-xs text-muted">
+                <div className="flex items-center gap-1.5 font-medium min-w-0" style={{ color: 'var(--accent-primary)' }}>
+                  <Scissors className="w-4 h-4 shrink-0" />
                   <span>
                     手动意群切分热身 · 第 {slashIdx + 1} / {plan.slashItems.length} 句（点击词间空隙添加 /）
                   </span>
@@ -504,7 +525,7 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                 <button
                   type="button"
                   onClick={() => setStage('pacer')}
-                  className="inline-flex items-center gap-1 text-muted hover:text-primary cursor-pointer"
+                  className="inline-flex items-center gap-1 text-muted hover:text-primary cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <span>跳至节奏视读</span>
                   <SkipForward className="w-3.5 h-3.5" />
@@ -518,9 +539,10 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                   borderColor: 'var(--border-subtle)'
                 }}
               >
-                {currentSlash.tokens.map((tok, idx) => {
-                  const isLast = idx === currentSlash.tokens.length - 1;
-                  const active = splitSet.has(idx);
+                {groupGluedTokens(currentSlash.tokens).map((unit) => {
+                  const idx = unit.endIndex;
+                  const allowSplit = unit.allowSplitAfter;
+                  const active = allowSplit && splitSet.has(idx);
                   const diff = diffMap.get(idx);
 
                   let bg = 'transparent';
@@ -537,27 +559,29 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                       color = 'var(--accent-primary)';
                       symbol = '/';
                     }
-                  } else if (slashResult && diff?.status === 'ai_only') {
+                  } else if (allowSplit && slashResult && diff?.status === 'ai_only') {
                     bg = 'rgba(217, 119, 6, 0.14)';
                     color = 'var(--tone-warn)';
                     symbol = '┆';
                   }
 
                   return (
-                    <span key={idx} className="inline-flex items-center">
-                      <span className="px-0.5 select-none">{tok}</span>
-                      {!isLast && (
+                    <span key={idx} className="inline-flex items-center whitespace-nowrap">
+                      <span className="px-0.5 select-none">{unit.text}</span>
+                      {allowSplit && (
                         <button
                           type="button"
                           disabled={Boolean(slashResult)}
-                          onClick={() =>
+                          aria-label="切换意群切分点"
+                          onClick={() => {
+                            if (isForbiddenSplitSlot(currentSlash.tokens, idx)) return;
                             setUserSplits((prev) =>
                               prev.includes(idx)
                                 ? prev.filter((x) => x !== idx)
                                 : [...prev, idx].sort((a, b) => a - b)
-                            )
-                          }
-                          className="mx-0.5 min-w-[22px] h-7 rounded-md font-sans text-sm font-bold flex items-center justify-center cursor-pointer transition-colors hover:bg-teal-700/15 disabled:cursor-default"
+                            );
+                          }}
+                          className="mx-0.5 min-w-7 h-8 rounded-md font-sans text-sm font-bold flex items-center justify-center cursor-pointer transition-colors hover:bg-teal-700/15 disabled:cursor-default"
                           style={{ backgroundColor: bg, color }}
                         >
                           {symbol}
@@ -583,7 +607,7 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                     onClick={() =>
                       evaluateSlashMutation.mutate({
                         tokens: currentSlash.tokens,
-                        userSplits,
+                        userSplits: filterValidSplits(currentSlash.tokens, userSplits),
                         aiChunks: currentSlash.aiChunks,
                         phrases: currentSlash.phrases
                       })
@@ -680,7 +704,6 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
             </div>
           )}
 
-          {/* STAGE 3: Chunk Pacer (Anti-Backtracking Speed Spotlight) */}
           {stage === 'pacer' && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -717,7 +740,6 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                 </div>
               </div>
 
-              {/* Speed & Playback Bar */}
               <div
                 className="rounded-2xl p-3.5 border flex flex-wrap items-center justify-between gap-4"
                 style={{
@@ -780,7 +802,6 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                 </div>
               </div>
 
-              {/* Chunk Pacer Spotlight Canvas */}
               <div
                 className="rounded-2xl p-5 sm:p-7 border font-reading-serif text-lg sm:text-xl leading-loose space-y-5"
                 style={{
@@ -830,7 +851,6 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
                 ))}
               </div>
 
-              {/* Active chunk linear gloss helper */}
               {showPacerGloss && plan.pacer.chunks[pacerIdx]?.gloss && (
                 <div
                   className="rounded-xl px-4 py-2.5 text-center text-sm font-medium"
@@ -852,7 +872,6 @@ export function ChunkWorkoutModal({ plan, onClose, onCompleted }: ChunkWorkoutMo
             </div>
           )}
 
-          {/* STAGE 4: Completion Summary */}
           {stage === 'summary' && (
             <div className="max-w-md mx-auto text-center py-6 space-y-6">
               <div

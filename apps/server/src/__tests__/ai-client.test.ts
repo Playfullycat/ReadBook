@@ -526,4 +526,144 @@ describe('AI Client OpenAI Parameter Compatibility', () => {
     expect(second.content).toBe('{"ok":true}');
     expect(seenStreams).toEqual([true, undefined, undefined]);
   });
+
+  it('does not disable stream when 400 complains about max_tokens with stream=true and ignores json prompt errors', async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      requests.push(body);
+      if (body.max_tokens !== undefined) {
+        return new Response(
+          JSON.stringify({
+            error: { message: "Unsupported parameter 'max_tokens' when stream=true" }
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return okJsonResponse('{"ok":true}', 'stream-safe-model');
+    };
+
+    const res1 = await createChatCompletion({
+      baseUrl: 'https://streamsafe.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'stream-safe-model',
+      stream: true,
+      maxTokens: 256,
+      responseFormatJson: true,
+      messages: [{ role: 'user', content: 'Hello' }],
+      fetchImpl
+    });
+    expect(res1.content).toBe('{"ok":true}');
+    expect(requests[0].stream).toBe(true);
+    expect(requests[1].stream).toBe(true);
+    expect(requests[1].max_completion_tokens).toBe(256);
+
+    const rfRequests: Array<Record<string, unknown>> = [];
+    const rfFetch: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      rfRequests.push(body);
+      if (rfRequests.length === 1) {
+        return new Response(
+          JSON.stringify({
+            error: { message: "messages must contain the word 'json' in some form" }
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return okJsonResponse('{"ok":true}', 'rf-model');
+    };
+
+    await expect(
+      createChatCompletion({
+        baseUrl: 'https://rf.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'rf-model',
+        responseFormatJson: true,
+        messages: [{ role: 'user', content: 'Hello' }],
+        fetchImpl: rfFetch
+      })
+    ).rejects.toThrow(/word 'json'/);
+
+    await createChatCompletion({
+      baseUrl: 'https://rf.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'rf-model',
+      responseFormatJson: true,
+      messages: [{ role: 'user', content: 'Return json' }],
+      fetchImpl: rfFetch
+    });
+    expect(rfRequests[1].response_format).toEqual({ type: 'json_object' });
+  });
+
+  it('surfaces HTTP 200 relay error payloads and does not commit compat hints on failed calls', async () => {
+    const objErrFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({ error: { message: 'upstream quota exceeded' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    await expect(
+      createChatCompletion({
+        baseUrl: 'https://relay-err.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'relay-model',
+        messages: [{ role: 'user', content: 'Hi' }],
+        fetchImpl: objErrFetch
+      })
+    ).rejects.toThrow('upstream quota exceeded');
+
+    const strErrFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: 'relay overloaded' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    await expect(
+      createChatCompletion({
+        baseUrl: 'https://relay-err.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'relay-model',
+        messages: [{ role: 'user', content: 'Hi' }],
+        fetchImpl: strErrFetch
+      })
+    ).rejects.toThrow('relay overloaded');
+
+    const poisonAttempts: Array<Record<string, unknown>> = [];
+    const poisonFetch: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      poisonAttempts.push(body);
+      if (poisonAttempts.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: 'stream is not supported' } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (poisonAttempts.length === 2) {
+        return new Response(
+          JSON.stringify({ error: { message: 'bad request unrelated' } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return okJsonResponse('{"ok":true}', 'poison-model');
+    };
+
+    await expect(
+      createChatCompletion({
+        baseUrl: 'https://poison.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'poison-model',
+        stream: true,
+        messages: [{ role: 'user', content: 'First' }],
+        fetchImpl: poisonFetch
+      })
+    ).rejects.toThrow('bad request unrelated');
+
+    await createChatCompletion({
+      baseUrl: 'https://poison.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'poison-model',
+      stream: true,
+      messages: [{ role: 'user', content: 'Second' }],
+      fetchImpl: poisonFetch
+    });
+    expect(poisonAttempts[2].stream).toBe(true);
+  });
 });

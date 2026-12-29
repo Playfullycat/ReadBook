@@ -78,7 +78,9 @@ const DEFAULT_STORED_BACKUP: StoredBackupConfig = {
 
 export class BackupService {
   private scheduledTask: ScheduledTask | null = null;
-  private isRestoring = false;
+  private restoring = false;
+  private opBusy = false;
+  private activeOp: Promise<void> | null = null;
 
   constructor(
     private readonly dbCtx: DatabaseContext,
@@ -86,6 +88,55 @@ export class BackupService {
     private readonly fetchImpl?: typeof fetch,
     private readonly preprocessService?: PreprocessService
   ) {}
+
+  isRestoring(): boolean {
+    return this.restoring;
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.activeOp) {
+      await this.activeOp.catch(() => undefined);
+    }
+  }
+
+  private async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.opBusy) {
+      throw new Error('当前已有备份或恢复任务正在进行，请稍候再试');
+    }
+    this.opBusy = true;
+    let done!: () => void;
+    this.activeOp = new Promise<void>((resolve) => {
+      done = resolve;
+    });
+    try {
+      return await fn();
+    } finally {
+      this.opBusy = false;
+      this.activeOp = null;
+      done();
+    }
+  }
+
+  private pruneLocalRollbacks(keep = 5): void {
+    try {
+      if (!fs.existsSync(this.config.backupsDir)) return;
+      const files = fs
+        .readdirSync(this.config.backupsDir)
+        .filter((f) => /^pre-restore-rollback-.*\.zip$/i.test(f))
+        .map((name) => {
+          const abs = path.join(this.config.backupsDir, name);
+          let mtimeMs = 0;
+          try {
+            mtimeMs = fs.statSync(abs).mtimeMs;
+          } catch {}
+          return { name, abs, mtimeMs };
+        })
+        .sort((a, b) => b.name.localeCompare(a.name) || b.mtimeMs - a.mtimeMs);
+      for (const old of files.slice(keep)) {
+        fs.rmSync(old.abs, { force: true });
+      }
+    } catch {}
+  }
 
   private getRawSetting(key: string): { value: string; encrypted: number } | undefined {
     return this.dbCtx.db
@@ -184,6 +235,11 @@ export class BackupService {
       throw new Error(`无效的 Cron 定时表达式：${input.cronExpression}`);
     }
 
+    const prev = this.getRuntimeConfig();
+    const nextWebdavUrl = input.webdav.url.trim();
+    const prevS3Endpoint = prev.s3.endpoint.trim();
+    const nextS3Endpoint = input.s3.endpoint.trim();
+
     const stored: StoredBackupConfig = {
       provider: input.provider,
       scheduleEnabled: input.scheduleEnabled,
@@ -191,12 +247,12 @@ export class BackupService {
       retentionCount: input.retentionCount,
       encryptBackups: input.encryptBackups,
       webdav: {
-        url: input.webdav.url,
+        url: nextWebdavUrl,
         username: input.webdav.username,
         remotePath: input.webdav.remotePath || '/ReadBookBackups'
       },
       s3: {
-        endpoint: input.s3.endpoint,
+        endpoint: nextS3Endpoint,
         region: input.s3.region || 'auto',
         bucket: input.s3.bucket,
         prefix: input.s3.prefix || 'readbook-backups/',
@@ -213,16 +269,26 @@ export class BackupService {
       this.setRawSetting('backup.encryptionPassword', input.encryptionPassword.trim(), true);
     }
 
-    if (input.webdav.clearPassword) {
+    const hasNewWebdavPassword = Boolean(input.webdav.password && input.webdav.password.trim().length > 0);
+    const webdavOriginChanged =
+      prev.webdav.url.trim().length > 0 &&
+      (!nextWebdavUrl || !isSameUrlOrigin(nextWebdavUrl, prev.webdav.url));
+    if (input.webdav.clearPassword || (webdavOriginChanged && !hasNewWebdavPassword)) {
       this.deleteRawSetting('backup.webdavPassword');
-    } else if (input.webdav.password && input.webdav.password.trim().length > 0) {
-      this.setRawSetting('backup.webdavPassword', input.webdav.password.trim(), true);
+    } else if (hasNewWebdavPassword) {
+      this.setRawSetting('backup.webdavPassword', input.webdav.password!.trim(), true);
     }
 
-    if (input.s3.clearSecretAccessKey) {
+    const hasNewS3Secret = Boolean(
+      input.s3.secretAccessKey && input.s3.secretAccessKey.trim().length > 0
+    );
+    const s3OriginChanged =
+      prevS3Endpoint !== nextS3Endpoint &&
+      (!prevS3Endpoint || !nextS3Endpoint || !isSameUrlOrigin(nextS3Endpoint, prevS3Endpoint));
+    if (input.s3.clearSecretAccessKey || (s3OriginChanged && !hasNewS3Secret)) {
       this.deleteRawSetting('backup.s3SecretAccessKey');
-    } else if (input.s3.secretAccessKey && input.s3.secretAccessKey.trim().length > 0) {
-      this.setRawSetting('backup.s3SecretAccessKey', input.s3.secretAccessKey.trim(), true);
+    } else if (hasNewS3Secret) {
+      this.setRawSetting('backup.s3SecretAccessKey', input.s3.secretAccessKey!.trim(), true);
     }
 
     this.reloadScheduler();
@@ -375,30 +441,29 @@ export class BackupService {
     sha256: string;
     encrypted: boolean;
   }> {
-    if (this.isRestoring) {
-      throw new Error('系统正在执行备份恢复，请稍候再试');
-    }
-    const archive = await createBackupArchive({
-      dbCtx: this.dbCtx,
-      config: this.config,
-      encryptionPassword
-    });
+    return this.runExclusive(async () => {
+      const archive = await createBackupArchive({
+        dbCtx: this.dbCtx,
+        config: this.config,
+        encryptionPassword
+      });
 
-    this.recordAudit({
-      target: 'local',
-      filename: archive.filename,
-      sizeBytes: archive.buffer.length,
-      sha256: archive.sha256,
-      encrypted: archive.encrypted,
-      status: 'success'
-    });
+      this.recordAudit({
+        target: 'local',
+        filename: archive.filename,
+        sizeBytes: archive.buffer.length,
+        sha256: archive.sha256,
+        encrypted: archive.encrypted,
+        status: 'success'
+      });
 
-    return {
-      filename: archive.filename,
-      buffer: archive.buffer,
-      sha256: archive.sha256,
-      encrypted: archive.encrypted
-    };
+      return {
+        filename: archive.filename,
+        buffer: archive.buffer,
+        sha256: archive.sha256,
+        encrypted: archive.encrypted
+      };
+    });
   }
 
   async restoreFromBuffer(
@@ -408,125 +473,132 @@ export class BackupService {
     if (this.config.dbPath === ':memory:') {
       throw new Error('内存数据库模式不支持原地文件恢复');
     }
-    if (this.isRestoring) {
-      throw new Error('当前正在执行恢复操作，请稍候');
-    }
 
-    this.isRestoring = true;
-    let rollbackPath: string | null = null;
-    let rollbackFilename: string | null = null;
-
-    try {
-      const rt = this.getRuntimeConfig();
-      const effectivePassword =
-        decryptionPassword && decryptionPassword.trim().length > 0
-          ? decryptionPassword.trim()
-          : rt.encryptionPassword;
-
-      const extracted = await inspectAndExtractBackupArchive(rawBuffer, effectivePassword);
-
-      fs.mkdirSync(this.config.backupsDir, { recursive: true });
-      const rollbackArchive = await createBackupArchive({
-        dbCtx: this.dbCtx,
-        config: this.config,
-        filenamePrefix: 'pre-restore-rollback'
-      });
-      rollbackFilename = rollbackArchive.filename;
-      rollbackPath = path.join(this.config.backupsDir, rollbackFilename);
-      fs.writeFileSync(rollbackPath, rollbackArchive.buffer);
-
+    return this.runExclusive(async () => {
+      this.restoring = true;
+      let rollbackPath: string | null = null;
+      let rollbackFilename: string | null = null;
       const tempReplaceDb = `${this.config.dbPath}.restoring`;
       const prevDbPath = `${this.config.dbPath}.prev`;
       const stagingBooksDir = `${this.config.booksDir}.restoring`;
       const prevBooksDir = `${this.config.booksDir}.prev`;
 
-      fs.rmSync(tempReplaceDb, { force: true });
-      fs.writeFileSync(tempReplaceDb, extracted.dbBuffer);
-
-      fs.rmSync(stagingBooksDir, { recursive: true, force: true });
-      fs.mkdirSync(stagingBooksDir, { recursive: true });
-      for (const file of extracted.bookFiles) {
-        const dest = resolveContainedPath(stagingBooksDir, ...file.relPath.split('/'));
-        if (!dest) continue;
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, file.data);
-      }
-
-      this.stopScheduler();
-      if (this.preprocessService) {
-        await this.preprocessService.pauseAllAndDrain();
-      }
-      this.dbCtx.close();
-
       try {
-        fs.rmSync(prevDbPath, { force: true });
-        if (fs.existsSync(this.config.dbPath)) {
-          fs.renameSync(this.config.dbPath, prevDbPath);
-        }
-        for (const suffix of ['-wal', '-shm']) {
-          const sidecar = `${this.config.dbPath}${suffix}`;
-          if (fs.existsSync(sidecar)) {
-            fs.rmSync(sidecar, { force: true });
-          }
-        }
-        fs.renameSync(tempReplaceDb, this.config.dbPath);
+        const rt = this.getRuntimeConfig();
+        const effectivePassword =
+          decryptionPassword && decryptionPassword.trim().length > 0
+            ? decryptionPassword.trim()
+            : rt.encryptionPassword;
 
-        fs.rmSync(prevBooksDir, { recursive: true, force: true });
-        if (fs.existsSync(this.config.booksDir)) {
-          fs.renameSync(this.config.booksDir, prevBooksDir);
-        }
-        fs.renameSync(stagingBooksDir, this.config.booksDir);
+        const extracted = await inspectAndExtractBackupArchive(rawBuffer, effectivePassword);
 
-        this.dbCtx.reopen();
-        fs.rmSync(prevDbPath, { force: true });
-        fs.rmSync(prevBooksDir, { recursive: true, force: true });
-      } catch (swapErr) {
+        fs.mkdirSync(this.config.backupsDir, { recursive: true });
+        const rollbackArchive = await createBackupArchive({
+          dbCtx: this.dbCtx,
+          config: this.config,
+          filenamePrefix: 'pre-restore-rollback'
+        });
+        rollbackFilename = rollbackArchive.filename;
+        rollbackPath = path.join(this.config.backupsDir, rollbackFilename);
+        fs.writeFileSync(rollbackPath, rollbackArchive.buffer);
+
+        fs.rmSync(tempReplaceDb, { force: true });
+        fs.writeFileSync(tempReplaceDb, extracted.dbBuffer);
+
+        fs.rmSync(stagingBooksDir, { recursive: true, force: true });
+        fs.mkdirSync(stagingBooksDir, { recursive: true });
+        for (const file of extracted.bookFiles) {
+          const dest = resolveContainedPath(stagingBooksDir, ...file.relPath.split('/'));
+          if (!dest) continue;
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, file.data);
+        }
+
+        this.stopScheduler();
+        if (this.preprocessService) {
+          await this.preprocessService.pauseAllAndDrain();
+        }
+        try {
+          this.dbCtx.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {}
+        this.dbCtx.close();
+
         try {
           for (const suffix of ['', '-wal', '-shm']) {
-            fs.rmSync(`${this.config.dbPath}${suffix}`, { force: true });
+            fs.rmSync(`${prevDbPath}${suffix}`, { force: true });
+            const livePath = `${this.config.dbPath}${suffix}`;
+            if (fs.existsSync(livePath)) {
+              fs.renameSync(livePath, `${prevDbPath}${suffix}`);
+            }
           }
-          if (fs.existsSync(prevDbPath)) {
-            fs.renameSync(prevDbPath, this.config.dbPath);
-          } else if (rollbackPath && fs.existsSync(rollbackPath)) {
-            const rb = await inspectAndExtractBackupArchive(fs.readFileSync(rollbackPath));
-            fs.writeFileSync(this.config.dbPath, rb.dbBuffer);
-          }
+          fs.renameSync(tempReplaceDb, this.config.dbPath);
 
-          if (fs.existsSync(prevBooksDir)) {
-            fs.rmSync(this.config.booksDir, { recursive: true, force: true });
-            fs.renameSync(prevBooksDir, this.config.booksDir);
+          fs.rmSync(prevBooksDir, { recursive: true, force: true });
+          if (fs.existsSync(this.config.booksDir)) {
+            fs.renameSync(this.config.booksDir, prevBooksDir);
           }
-        } catch {
-          // Best effort rollback
-        } finally {
-          fs.rmSync(tempReplaceDb, { force: true });
-          fs.rmSync(stagingBooksDir, { recursive: true, force: true });
+          fs.renameSync(stagingBooksDir, this.config.booksDir);
+
           this.dbCtx.reopen();
+          for (const suffix of ['', '-wal', '-shm']) {
+            fs.rmSync(`${prevDbPath}${suffix}`, { force: true });
+          }
+          fs.rmSync(prevBooksDir, { recursive: true, force: true });
+        } catch (swapErr) {
+          try {
+            for (const suffix of ['', '-wal', '-shm']) {
+              fs.rmSync(`${this.config.dbPath}${suffix}`, { force: true });
+            }
+            if (fs.existsSync(prevDbPath)) {
+              for (const suffix of ['', '-wal', '-shm']) {
+                const savedPath = `${prevDbPath}${suffix}`;
+                if (fs.existsSync(savedPath)) {
+                  fs.renameSync(savedPath, `${this.config.dbPath}${suffix}`);
+                }
+              }
+            } else if (rollbackPath && fs.existsSync(rollbackPath)) {
+              const rb = await inspectAndExtractBackupArchive(fs.readFileSync(rollbackPath));
+              fs.writeFileSync(this.config.dbPath, rb.dbBuffer);
+            }
+
+            if (fs.existsSync(prevBooksDir)) {
+              fs.rmSync(this.config.booksDir, { recursive: true, force: true });
+              fs.renameSync(prevBooksDir, this.config.booksDir);
+            }
+          } catch {
+          } finally {
+            fs.rmSync(tempReplaceDb, { force: true });
+            fs.rmSync(stagingBooksDir, { recursive: true, force: true });
+            this.dbCtx.reopen();
+          }
+          throw swapErr;
         }
-        throw swapErr;
+
+        this.pruneLocalRollbacks(5);
+        this.reloadScheduler();
+        this.preprocessService?.resumeInterruptedJobs();
+
+        const booksCount = Number(
+          (this.dbCtx.db.prepare('SELECT COUNT(*) AS cnt FROM books').get() as { cnt: number }).cnt
+        );
+        const vocabCount = Number(
+          (this.dbCtx.db.prepare('SELECT COUNT(*) AS cnt FROM vocab_items').get() as { cnt: number })
+            .cnt
+        );
+
+        return {
+          ok: true,
+          restoredBooksCount: booksCount,
+          restoredVocabCount: vocabCount,
+          schemaVersion: this.dbCtx.schemaVersion,
+          rollbackFilename
+        };
+      } finally {
+        fs.rmSync(tempReplaceDb, { force: true });
+        fs.rmSync(stagingBooksDir, { recursive: true, force: true });
+        this.restoring = false;
       }
-
-      this.reloadScheduler();
-      this.preprocessService?.resumeInterruptedJobs();
-
-      const booksCount = Number(
-        (this.dbCtx.db.prepare('SELECT COUNT(*) AS cnt FROM books').get() as { cnt: number }).cnt
-      );
-      const vocabCount = Number(
-        (this.dbCtx.db.prepare('SELECT COUNT(*) AS cnt FROM vocab_items').get() as { cnt: number })
-          .cnt
-      );
-
-      return {
-        ok: true,
-        restoredBooksCount: booksCount,
-        restoredVocabCount: vocabCount,
-        schemaVersion: this.dbCtx.schemaVersion,
-        rollbackFilename
-      };
-    } finally {
-      this.isRestoring = false;
-    }
+    });
   }
 
   async testRemoteConnection(draftInput?: BackupConfigUpdateInput): Promise<RemoteTestResult> {
@@ -613,65 +685,64 @@ export class BackupService {
     record: BackupRecordItem;
     prunedCount: number;
   }> {
-    if (this.isRestoring) {
-      throw new Error('系统正在执行备份恢复，请稍候再试');
-    }
-    const rt = this.getRuntimeConfig();
-    if (rt.provider === 'none') {
-      throw new Error('尚未启用远程备份存储，请先配置 WebDAV 或 S3');
-    }
-
-    if (rt.encryptBackups && !rt.encryptionPassword) {
-      throw new Error('已开启备份加密，但尚未设置备份加密密码');
-    }
-
-    const adapter = this.buildAdapterFromRuntime(rt);
-    const archive = await createBackupArchive({
-      dbCtx: this.dbCtx,
-      config: this.config,
-      encryptionPassword: rt.encryptBackups ? rt.encryptionPassword : undefined
-    });
-
-    try {
-      await adapter.upload(archive.filename, archive.buffer);
-
-      let prunedCount = 0;
-      try {
-        const remoteFiles = await adapter.list();
-        if (remoteFiles.length > rt.retentionCount) {
-          const toDelete = remoteFiles.slice(rt.retentionCount);
-          for (const oldFile of toDelete) {
-            await adapter.delete(oldFile.filename);
-            prunedCount++;
-          }
-        }
-      } catch (pruneErr) {
-        console.warn('[ReadBook Backup] Remote retention pruning failed:', pruneErr);
+    return this.runExclusive(async () => {
+      const rt = this.getRuntimeConfig();
+      if (rt.provider === 'none') {
+        throw new Error('尚未启用远程备份存储，请先配置 WebDAV 或 S3');
       }
 
-      const record = this.recordAudit({
-        target: rt.provider,
-        filename: archive.filename,
-        sizeBytes: archive.buffer.length,
-        sha256: archive.sha256,
-        encrypted: archive.encrypted,
-        status: 'success'
+      if (rt.encryptBackups && !rt.encryptionPassword) {
+        throw new Error('已开启备份加密，但尚未设置备份加密密码');
+      }
+
+      const adapter = this.buildAdapterFromRuntime(rt);
+      const archive = await createBackupArchive({
+        dbCtx: this.dbCtx,
+        config: this.config,
+        encryptionPassword: rt.encryptBackups ? rt.encryptionPassword : undefined
       });
 
-      return { record, prunedCount };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.recordAudit({
-        target: rt.provider,
-        filename: archive.filename,
-        sizeBytes: archive.buffer.length,
-        sha256: archive.sha256,
-        encrypted: archive.encrypted,
-        status: 'failed',
-        errorMessage: message
-      });
-      throw err;
-    }
+      try {
+        await adapter.upload(archive.filename, archive.buffer);
+
+        let prunedCount = 0;
+        try {
+          const remoteFiles = await adapter.list();
+          if (remoteFiles.length > rt.retentionCount) {
+            const toDelete = remoteFiles.slice(rt.retentionCount);
+            for (const oldFile of toDelete) {
+              await adapter.delete(oldFile.filename);
+              prunedCount++;
+            }
+          }
+        } catch (pruneErr) {
+          console.warn('[ReadBook Backup] Remote retention pruning failed:', pruneErr);
+        }
+
+        const record = this.recordAudit({
+          target: rt.provider,
+          filename: archive.filename,
+          sizeBytes: archive.buffer.length,
+          sha256: archive.sha256,
+          encrypted: archive.encrypted,
+          status: 'success'
+        });
+
+        return { record, prunedCount };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.recordAudit({
+          target: rt.provider,
+          filename: archive.filename,
+          sizeBytes: archive.buffer.length,
+          sha256: archive.sha256,
+          encrypted: archive.encrypted,
+          status: 'failed',
+          errorMessage: message
+        });
+        throw err;
+      }
+    });
   }
 
   async listRemoteBackups(): Promise<RemoteBackupFile[]> {

@@ -92,7 +92,8 @@ export function StudioPage() {
   const [wordsPerChapter, setWordsPerChapter] = useState(500);
 
   const [expandedBibleId, setExpandedBibleId] = useState<string | null>(null);
-  const [continuingBookId, setContinuingBookId] = useState<string | null>(null);
+  const [showDirectCreate, setShowDirectCreate] = useState(false);
+  const [continuingBookIds, setContinuingBookIds] = useState<string[]>([]);
   const [directionHints, setDirectionHints] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{
     type: 'ok' | 'err';
@@ -129,9 +130,17 @@ export function StudioPage() {
   const isBrowserTts = (settingsQuery.data?.tts.provider ?? 'browser') === 'browser';
 
   const saveProfileMutation = useMutation({
-    mutationFn: api.updateVocabProfile,
+    mutationFn: ({ next }: { next: VocabProfile; prev: VocabProfile }) =>
+      api.updateVocabProfile(next),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['settings'] });
+    },
+    onError: (err, { prev }) => {
+      setProfile(prev);
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : '保存词汇量画像失败'
+      });
     }
   });
 
@@ -219,11 +228,10 @@ export function StudioPage() {
         autoPrefetchTts
       }),
     onMutate: ({ bookId }) => {
-      setContinuingBookId(bookId);
+      setContinuingBookIds((prev) => (prev.includes(bookId) ? prev : [...prev, bookId]));
       setFeedback(null);
     },
     onSuccess: (res) => {
-      setContinuingBookId(null);
       queryClient.invalidateQueries({ queryKey: ['studio-creations'] });
       queryClient.invalidateQueries({ queryKey: ['books'] });
       queryClient.invalidateQueries({ queryKey: ['book', res.book.id] });
@@ -242,18 +250,21 @@ export function StudioPage() {
       });
     },
     onError: (err) => {
-      setContinuingBookId(null);
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : '续写下一章失败'
       });
+    },
+    onSettled: (_data, _err, { bookId }) => {
+      setContinuingBookIds((prev) => prev.filter((id) => id !== bookId));
     }
   });
 
   const updateProfileQuick = (patch: Partial<VocabProfile>) => {
-    const next = { ...profile, ...patch };
+    const prev = profile;
+    const next = { ...prev, ...patch };
     setProfile(next);
-    saveProfileMutation.mutate(next);
+    saveProfileMutation.mutate({ next, prev });
   };
 
   const buildNovelInput = (): CreateNovelInput => ({
@@ -847,49 +858,70 @@ export function StudioPage() {
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted pt-0.5">
-                <span>快捷一步模式：</span>
+              <div className="space-y-2 pt-0.5">
                 <button
                   type="button"
-                  disabled={isGenerating}
-                  onClick={() => {
-                    setFeedback(null);
-                    createNovelMutation.mutate(buildNovelInput());
-                  }}
-                  className="btn-secondary py-1.5 px-3 text-xs"
+                  aria-expanded={showDirectCreate}
+                  onClick={() => setShowDirectCreate((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-primary cursor-pointer transition-colors"
                 >
-                  {createNovelMutation.isPending ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>正在一步创建并写第 1 章...</span>
-                    </>
+                  {showDirectCreate ? (
+                    <ChevronUp className="w-3.5 h-3.5 shrink-0" />
                   ) : (
-                    <>
-                      <Wand2 className="w-3.5 h-3.5" />
-                      <span>直接一步创建 + 第 1 章（API）</span>
-                    </>
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0" />
                   )}
+                  <span>
+                    {showDirectCreate
+                      ? '收起一步快速成章模式（跳过总大纲直接写第 1 章）'
+                      : '展开一步快速成章模式（跳过总大纲直接写第 1 章）'}
+                  </span>
                 </button>
 
-                <button
-                  type="button"
-                  disabled={isGenerating}
-                  onClick={() => {
-                    setFeedback(null);
-                    setWebAiTarget({
-                      type: 'studio',
-                      task: {
-                        kind: 'novel_create',
-                        params: buildNovelInput()
-                      },
-                      onCompleted: handleWebStudioCompleted
-                    });
-                  }}
-                  className="btn-secondary py-1.5 px-3 text-xs"
-                >
-                  <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                  <span>直接一步创建 + 第 1 章（网页 AI）</span>
-                </button>
+                {showDirectCreate && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+                    <button
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() => {
+                        setFeedback(null);
+                        createNovelMutation.mutate(buildNovelInput());
+                      }}
+                      className="btn-secondary py-1.5 px-3 text-xs"
+                    >
+                      {createNovelMutation.isPending ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>正在一步创建并写第 1 章...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Wand2 className="w-3.5 h-3.5" />
+                          <span>直接一步创建 + 第 1 章（API）</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() => {
+                        setFeedback(null);
+                        setWebAiTarget({
+                          type: 'studio',
+                          task: {
+                            kind: 'novel_create',
+                            params: buildNovelInput()
+                          },
+                          onCompleted: handleWebStudioCompleted
+                        });
+                      }}
+                      className="btn-secondary py-1.5 px-3 text-xs"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                      <span>直接一步创建 + 第 1 章（网页 AI）</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </form>
@@ -924,7 +956,7 @@ export function StudioPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={continuingBookId === feedback.outlineBookId}
+                  disabled={continuingBookIds.includes(feedback.outlineBookId)}
                   onClick={() =>
                     continueNovelMutation.mutate({
                       bookId: feedback.outlineBookId!,
@@ -933,7 +965,7 @@ export function StudioPage() {
                   }
                   className="btn-secondary py-1.5 px-3 text-xs"
                 >
-                  {continuingBookId === feedback.outlineBookId ? (
+                  {continuingBookIds.includes(feedback.outlineBookId) ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Wand2 className="w-3.5 h-3.5" />
@@ -991,7 +1023,7 @@ export function StudioPage() {
               const isOutlineOnly = isNovel && item.totalChapters === 0;
               const bible = item.storyBible;
               const isExpanded = expandedBibleId === item.id;
-              const isContinuing = continuingBookId === item.id;
+              const isContinuing = continuingBookIds.includes(item.id);
               const hint = directionHints[item.id] ?? '';
               const nextNum = item.totalChapters + 1;
               const nextChapterPlan = bible?.chapterPlans?.find((p) => p.chapter === nextNum);
@@ -1050,7 +1082,7 @@ export function StudioPage() {
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2">
                       {isNovel && bible && (
                         <button
                           type="button"
@@ -1339,7 +1371,7 @@ export function StudioPage() {
                           placeholder="留空按大纲自然推进，或输入你想看的剧情转折..."
                           className="input-editorial py-1.5 text-xs flex-1"
                         />
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
                             disabled={isContinuing}

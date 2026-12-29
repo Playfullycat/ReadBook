@@ -273,6 +273,26 @@ type ParsedStudioParagraph =
       }>;
     };
 
+function hasNonEmptyValue(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (value && typeof value === 'object') return Object.keys(value).length > 0;
+  return false;
+}
+
+function hasNonEmptyAnalysisFields(raw: RawAiSentenceResult): boolean {
+  return (
+    hasNonEmptyValue(raw.c) ||
+    hasNonEmptyValue(raw.chunks) ||
+    hasNonEmptyValue(raw.p) ||
+    hasNonEmptyValue(raw.phrases) ||
+    hasNonEmptyValue(raw.t) ||
+    hasNonEmptyValue(raw.translation) ||
+    hasNonEmptyValue(raw.g) ||
+    hasNonEmptyValue(raw.grammar)
+  );
+}
+
 function isRawAnnotatedSentenceEntry(value: unknown): value is RawAiSentenceResult {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   return (
@@ -345,10 +365,7 @@ function normalizeStudioParagraphs(
       if (isRawAnnotatedSentenceEntry(entry)) {
         const text = extractTextFromRawSentence(entry);
         if (text) {
-          const hasAnalysis = Boolean(
-            entry.c || entry.chunks || entry.p || entry.phrases || entry.t || entry.translation || entry.g || entry.grammar
-          );
-          if (hasAnalysis) {
+          if (hasNonEmptyAnalysisFields(entry)) {
             normalized.push({ kind: 'annotated', sentences: [{ text, raw: entry }] });
           } else {
             normalized.push({ kind: 'plain', text });
@@ -643,18 +660,7 @@ export class StudioService {
       for (const item of para.sentences) {
         const cleanText = item.text.replace(/\s+/g, ' ').trim();
         if (!cleanText) continue;
-        const hasAnalysisFields = Boolean(
-          item.raw.c ||
-            item.raw.chunks ||
-            item.raw.p ||
-            item.raw.phrases ||
-            item.raw.t ||
-            item.raw.translation ||
-            item.raw.g ||
-            item.raw.grammar
-        );
-
-        if (!hasAnalysisFields) {
+        if (!hasNonEmptyAnalysisFields(item.raw)) {
           for (const part of splitSentences(cleanText)) {
             const tokens = tokenizeSentence(part);
             if (tokens.length === 0) continue;
@@ -712,9 +718,7 @@ export class StudioService {
       this.phraseLexiconService.harvestPhrases(harvestedPhrases, 'studio');
     }
 
-    if (hasInlineAnnotations) {
-      this.analysisService.recomputeChapterAndBookStatus(chapterId);
-    }
+    this.analysisService.recomputeChapterAndBookStatus(chapterId);
 
     return {
       chapterId,
@@ -1024,7 +1028,7 @@ Return STRICT JSON ONLY:
       wordsPerChapter: input.wordsPerChapter,
       characters: Array.isArray(parsed.characters)
         ? parsed.characters
-            .filter((c) => c.name)
+            .filter((c) => c && typeof c === 'object' && c.name)
             .map((c) => ({
               name: String(c.name).trim(),
               role: String(c.role ?? '角色').trim(),
@@ -1239,7 +1243,7 @@ Return STRICT JSON ONLY:
       wordsPerChapter: input.wordsPerChapter,
       characters: Array.isArray(parsed.characters)
         ? parsed.characters
-            .filter((c) => c.name)
+            .filter((c) => c && typeof c === 'object' && c.name)
             .map((c) => ({
               name: String(c.name).trim(),
               role: String(c.role ?? '角色').trim(),

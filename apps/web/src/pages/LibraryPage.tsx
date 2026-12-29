@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { usePreprocessEvents } from '../hooks/usePreprocessEvents';
+import { useOverlayLayer } from '../hooks/useOverlayLayer';
 import { ImportBookModal } from '../components/ImportBookModal';
 
 const SOURCE_LABELS: Record<BookSourceType, { label: string; tone: string }> = {
@@ -38,6 +39,15 @@ const SOURCE_LABELS: Record<BookSourceType, { label: string; tone: string }> = {
   paste: { label: '摘录粘贴', tone: '#b45309' },
   ai_article: { label: 'AI 文章', tone: '#059669' },
   ai_novel: { label: 'AI 连载', tone: '#be185d' }
+};
+
+const ORIGIN_LABELS: Record<BookSourceType, string> = {
+  epub: '本地电子书',
+  txt: '本地导入',
+  md: '本地导入',
+  paste: '手动摘录',
+  ai_article: 'AI 专题文章',
+  ai_novel: 'AI 连载小说'
 };
 
 function formatWordCount(words: number): string {
@@ -63,6 +73,7 @@ export function LibraryPage() {
   const [ppMode, setPpMode] = useState<'light' | 'standard' | 'deep'>('standard');
   const [ppScope, setPpScope] = useState<PreprocessScope>('all');
   const [ppFirstN, setPpFirstN] = useState(3);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const booksQuery = useQuery({
     queryKey: ['books'],
@@ -94,27 +105,39 @@ export function LibraryPage() {
 
   const seedMutation = useMutation({
     mutationFn: api.seedSampleBook,
+    onMutate: () => setActionError(null),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['books'] });
       navigate(`/read/${res.book.id}/0`);
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : '载入示例文章失败');
     }
   });
 
   const updateMutation = useMutation({
     mutationFn: ({ id, title, author }: { id: string; title: string; author: string }) =>
       api.updateBook(id, { title, author }),
+    onMutate: () => setActionError(null),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['books'] });
       setEditingBook(null);
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : '更新书籍信息失败');
     }
   });
 
   const deleteMutation = useMutation({
     mutationFn: api.deleteBook,
+    onMutate: () => setActionError(null),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['books'] });
       queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] });
       setDeletingBookId(null);
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : '删除书籍失败');
     }
   });
 
@@ -129,24 +152,40 @@ export function LibraryPage() {
 
   const pauseJobMutation = useMutation({
     mutationFn: api.pausePreprocessJob,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] })
+    onMutate: () => setActionError(null),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] }),
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : '暂停任务失败');
+    }
   });
 
   const resumeJobMutation = useMutation({
     mutationFn: api.resumePreprocessJob,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] })
+    onMutate: () => setActionError(null),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] }),
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : '恢复任务失败');
+    }
   });
 
   const retryJobMutation = useMutation({
     mutationFn: api.retryPreprocessJob,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] })
+    onMutate: () => setActionError(null),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] }),
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : '重试任务失败');
+    }
   });
 
   const cancelJobMutation = useMutation({
     mutationFn: api.cancelPreprocessJob,
+    onMutate: () => setActionError(null),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] });
       queryClient.invalidateQueries({ queryKey: ['books'] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : '取消任务失败');
     }
   });
 
@@ -175,10 +214,21 @@ export function LibraryPage() {
   }, [books, searchQuery]);
 
   const openEdit = (book: BookSummary) => {
+    updateMutation.reset();
     setEditingBook(book);
     setEditTitle(book.title);
     setEditAuthor(book.author);
   };
+
+  useOverlayLayer(
+    Boolean(preprocessTarget),
+    () => {
+      startJobMutation.reset();
+      setPreprocessTarget(null);
+    },
+    { lockScroll: true }
+  );
+  useOverlayLayer(Boolean(editingBook), () => setEditingBook(null), { lockScroll: true });
 
   return (
     <div className="space-y-6 pb-12">
@@ -217,6 +267,23 @@ export function LibraryPage() {
           </button>
         </div>
       </header>
+
+      {actionError && (
+        <div className="rounded-xl px-4 py-2.5 border border-red-500/30 bg-red-500/10 text-red-600 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span className="break-words">{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="关闭错误提示"
+            className="p-1 rounded hover:bg-black/10 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {books.length > 0 && (
         <div className="relative max-w-md">
@@ -350,7 +417,7 @@ export function LibraryPage() {
                             color: 'var(--accent-primary)'
                           }}
                         >
-                          {sourceMeta.label}
+                          {book.coverUrl ? sourceMeta.label : ORIGIN_LABELS[book.sourceType]}
                         </span>
                         {isOutlineOnly && (
                           <span className="text-[10px] font-medium px-2 py-0.5 rounded-full whitespace-nowrap text-[color:var(--tone-warn)] bg-amber-500/15">
@@ -437,8 +504,9 @@ export function LibraryPage() {
                           <button
                             type="button"
                             title="暂停任务"
+                            aria-label="暂停任务"
                             onClick={() => pauseJobMutation.mutate(job.id)}
-                            className="p-1 rounded hover:bg-black/10 cursor-pointer"
+                            className="min-w-8 min-h-8 inline-flex items-center justify-center p-1 rounded hover:bg-black/10 cursor-pointer"
                           >
                             <Pause className="w-3.5 h-3.5" />
                           </button>
@@ -447,8 +515,9 @@ export function LibraryPage() {
                           <button
                             type="button"
                             title="继续任务"
+                            aria-label="继续任务"
                             onClick={() => resumeJobMutation.mutate(job.id)}
-                            className="p-1 rounded hover:bg-black/10 cursor-pointer"
+                            className="min-w-8 min-h-8 inline-flex items-center justify-center p-1 rounded hover:bg-black/10 cursor-pointer"
                           >
                             <Play className="w-3.5 h-3.5" />
                           </button>
@@ -457,8 +526,9 @@ export function LibraryPage() {
                           <button
                             type="button"
                             title="重试任务"
+                            aria-label="重试任务"
                             onClick={() => retryJobMutation.mutate(job.id)}
-                            className="p-1 rounded hover:bg-black/10 cursor-pointer text-red-700"
+                            className="min-w-8 min-h-8 inline-flex items-center justify-center p-1 rounded hover:bg-black/10 cursor-pointer text-red-700"
                           >
                             <RotateCcw className="w-3.5 h-3.5" />
                           </button>
@@ -466,8 +536,9 @@ export function LibraryPage() {
                         <button
                           type="button"
                           title="取消任务"
+                          aria-label="取消任务"
                           onClick={() => cancelJobMutation.mutate(job.id)}
-                          className="p-1 rounded hover:bg-black/10 cursor-pointer text-muted"
+                          className="min-w-8 min-h-8 inline-flex items-center justify-center p-1 rounded hover:bg-black/10 cursor-pointer text-muted"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -543,7 +614,7 @@ export function LibraryPage() {
                         <button
                           type="button"
                           onClick={() => setDeletingBookId(null)}
-                          className="p-1.5 rounded-lg text-muted hover:bg-black/5 cursor-pointer"
+                          className="min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-lg text-muted hover:bg-black/5 cursor-pointer"
                           aria-label="取消删除"
                         >
                           <X className="w-4 h-4" />
@@ -552,7 +623,8 @@ export function LibraryPage() {
                           type="button"
                           disabled={deleteMutation.isPending}
                           onClick={() => deleteMutation.mutate(book.id)}
-                          className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-red-600 text-white hover:bg-red-700 cursor-pointer"
+                          aria-label="确认删除书籍"
+                          className="min-h-8 px-3 py-1 rounded-lg text-xs font-semibold bg-red-600 text-white hover:bg-red-700 cursor-pointer"
                         >
                           {deleteMutation.isPending ? '删除中...' : '确认'}
                         </button>
@@ -584,7 +656,8 @@ export function LibraryPage() {
                               setPpScope('all');
                             }}
                             title="启动 AI 意群与词组预处理"
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap text-secondary hover:text-primary hover:bg-black/5 cursor-pointer transition-colors"
+                            aria-label={book.preprocessStatus === 'done' ? `升级 ${book.title} 的分析` : `预处理 ${book.title}`}
+                            className="min-h-8 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap text-secondary hover:text-primary hover:bg-black/5 cursor-pointer transition-colors"
                           >
                             <Zap className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
                             <span>{book.preprocessStatus === 'done' ? '升级分析' : 'AI 预处理'}</span>
@@ -594,7 +667,8 @@ export function LibraryPage() {
                           type="button"
                           onClick={() => openEdit(book)}
                           title="编辑书名与作者"
-                          className="p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer transition-colors"
+                          aria-label={`编辑 ${book.title} 的书名与作者`}
+                          className="min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer transition-colors"
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
@@ -602,7 +676,8 @@ export function LibraryPage() {
                           type="button"
                           onClick={() => setDeletingBookId(book.id)}
                           title="删除书籍"
-                          className="p-1.5 rounded-lg text-muted hover:text-red-600 hover:bg-red-500/10 cursor-pointer transition-colors"
+                          aria-label={`删除 ${book.title}`}
+                          className="min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-lg text-muted hover:text-red-600 hover:bg-red-500/10 cursor-pointer transition-colors"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -627,19 +702,35 @@ export function LibraryPage() {
 
       {preprocessTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45"
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/45"
           onClick={() => {
             startJobMutation.reset();
             setPreprocessTarget(null);
           }}
         >
           <div
-            className="surface-card rounded-2xl p-6 max-w-md w-full space-y-4 shadow-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label="启动后台 AI 意群预处理"
+            className="surface-card rounded-2xl p-5 sm:p-6 max-w-md w-full max-h-[90dvh] overflow-y-auto space-y-4 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div>
-              <h3 className="text-base font-bold">启动后台 AI 意群预处理</h3>
-              <p className="text-xs text-muted mt-0.5 line-clamp-1">{preprocessTarget.title}</p>
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-base font-bold">启动后台 AI 意群预处理</h3>
+                <p className="text-xs text-muted mt-0.5 line-clamp-1">{preprocessTarget.title}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  startJobMutation.reset();
+                  setPreprocessTarget(null);
+                }}
+                aria-label="关闭预处理弹窗"
+                className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
             <div className="space-y-2">
@@ -774,14 +865,27 @@ export function LibraryPage() {
 
       {editingBook && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45"
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/45"
           onClick={() => setEditingBook(null)}
         >
           <div
-            className="surface-card rounded-2xl p-6 max-w-md w-full space-y-4 shadow-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label="编辑书籍信息"
+            className="surface-card rounded-2xl p-5 sm:p-6 max-w-md w-full max-h-[90dvh] overflow-y-auto space-y-4 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-base font-bold">编辑书籍信息</h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-bold">编辑书籍信息</h3>
+              <button
+                type="button"
+                onClick={() => setEditingBook(null)}
+                aria-label="关闭编辑窗口"
+                className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
             <div className="space-y-3">
               <div className="space-y-1">
                 <label htmlFor="edit-book-title" className="text-xs text-secondary block">
@@ -808,6 +912,16 @@ export function LibraryPage() {
                 />
               </div>
             </div>
+            {updateMutation.error && (
+              <div className="rounded-xl px-3 py-2 border border-red-500/30 bg-red-500/10 text-red-600 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span className="break-words">
+                  {updateMutation.error instanceof Error
+                    ? updateMutation.error.message
+                    : '更新书籍信息失败'}
+                </span>
+              </div>
+            )}
             <div className="flex justify-end gap-2.5 pt-2">
               <button
                 type="button"

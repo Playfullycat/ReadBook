@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { joinTokens } from '@readbook/shared';
 import {
   alignChunksToTokens,
   alignPhrasesToTokens,
@@ -95,6 +96,21 @@ describe('AI Chunk & Phrase Analyzer Alignment', () => {
     const mg = local.find((p) => p.lemma === 'meeting group')!;
     const enclosing = fallback.chunks.find((c) => mg.start >= c.start && mg.end <= c.end);
     expect(enclosing).toBeDefined();
+
+    const dialogue =
+      '"In light of how human working memory works," Clara explained, "our brains hold few units."';
+    const dialogueTokens = tokenizeSentence(dialogue);
+    const dialogueFallback = buildLocalFallbackAnalysis({
+      id: 's2',
+      text: dialogue,
+      tokens: dialogueTokens
+    });
+    expect(joinTokens(dialogueTokens.slice(dialogueFallback.chunks[0].start, dialogueFallback.chunks[0].end + 1))).toBe(
+      '"In light of how human working memory works,"'
+    );
+    expect(joinTokens(dialogueTokens.slice(dialogueFallback.chunks[1].start, dialogueFallback.chunks[1].end + 1))).toBe(
+      'Clara explained,'
+    );
   });
 
   it('parses compact tuple JSON schema and automatically bisects batches when a multi-sentence call times out', async () => {
@@ -213,5 +229,29 @@ describe('AI Chunk & Phrase Analyzer Alignment', () => {
     );
     expect(aligned.grammar?.skeleton).toBe('Lin Hao knelt down and felt underneath the flowerpot.');
     expect(aligned.grammar?.points).toHaveLength(2);
+  });
+
+  it('keeps opening straight quotes attached to the following chunk and requires integer phrase indices', () => {
+    const tokens = ['She', 'said', '"', 'Hello', 'world', '"', '.'];
+    const chunks = alignChunksToTokens(tokens, [
+      { text: 'She said', role: '主谓' },
+      { text: 'Hello world', role: '引语' }
+    ]);
+    expect(chunks).toHaveLength(2);
+    expect(tokens.slice(chunks[0].start, chunks[0].end + 1)).toEqual(['She', 'said']);
+    expect(tokens.slice(chunks[1].start, chunks[1].end + 1)).toEqual([
+      '"',
+      'Hello',
+      'world',
+      '"',
+      '.'
+    ]);
+
+    const phrases = alignPhrasesToTokens(
+      tokens,
+      [{ start: 1.5, end: 2.5, meaning: 'bad index' }],
+      false
+    );
+    expect(phrases).toEqual([]);
   });
 });

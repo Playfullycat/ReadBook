@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { VocabAssessmentResult, VocabProfile } from '@readbook/shared';
-import { X, GraduationCap, Loader2, Check, RotateCcw } from 'lucide-react';
+import { X, GraduationCap, Loader2, Check, RotateCcw, AlertCircle } from 'lucide-react';
 import { api } from '../lib/api';
+import { useOverlayLayer } from '../hooks/useOverlayLayer';
 
 interface VocabAssessmentModalProps {
   open: boolean;
@@ -35,6 +36,8 @@ export function VocabAssessmentModal({
     }
   });
 
+  useOverlayLayer(open, onClose, { lockScroll: true });
+
   if (!open) return null;
 
   const items = wordsQuery.data?.items ?? [];
@@ -42,7 +45,10 @@ export function VocabAssessmentModal({
 
   const handleAnswer = (known: 'known' | 'fuzzy' | 'unknown') => {
     if (!current) return;
-    const nextAnswers = [...answers, { id: current.id, known }];
+    const nextAnswers = [
+      ...answers.filter((a) => a.id !== current.id),
+      { id: current.id, known }
+    ];
     setAnswers(nextAnswers);
     if (index + 1 >= items.length) {
       submitMutation.mutate({ answers: nextAnswers, applyToProfile: true });
@@ -52,6 +58,7 @@ export function VocabAssessmentModal({
   };
 
   const reset = () => {
+    submitMutation.reset();
     setIndex(0);
     setAnswers([]);
     setResult(null);
@@ -59,31 +66,59 @@ export function VocabAssessmentModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4"
       onClick={onClose}
     >
       <div
-        className="surface-card rounded-3xl w-full max-w-lg p-6 sm:p-7 shadow-2xl space-y-5"
+        role="dialog"
+        aria-modal="true"
+        aria-label="2 分钟自适应词汇量快测"
+        className="surface-card rounded-3xl w-full max-w-lg max-h-[90dvh] flex flex-col shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <GraduationCap className="w-5 h-5" style={{ color: 'var(--accent-primary)' }} />
-            <h3 className="text-base font-bold m-0">2 分钟自适应词汇量快测</h3>
+        <div
+          className="px-5 sm:px-6 py-4 border-b flex items-center justify-between gap-3 shrink-0"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <GraduationCap className="w-5 h-5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+            <h3 className="text-base font-bold m-0 truncate">2 分钟自适应词汇量快测</h3>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-muted hover:text-primary cursor-pointer"
+            aria-label="关闭词汇量快测"
+            className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-muted hover:text-primary cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
+        <div className="p-5 sm:p-6 overflow-y-auto flex-1 space-y-5">
+
         {wordsQuery.isLoading || submitMutation.isPending ? (
           <div className="py-12 flex items-center justify-center gap-2 text-sm text-secondary">
             <Loader2 className="w-5 h-5 animate-spin" />
             <span>{submitMutation.isPending ? '正在评估并更新你的词汇量画像...' : '加载测评词库...'}</span>
+          </div>
+        ) : wordsQuery.isError ? (
+          <div className="py-8 space-y-4 text-center">
+            <div className="rounded-xl p-3.5 text-xs border border-red-500/30 bg-red-500/10 text-red-600 flex items-center justify-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>
+                {wordsQuery.error instanceof Error
+                  ? wordsQuery.error.message
+                  : '加载测评词库失败'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void wordsQuery.refetch()}
+              className="btn-primary text-xs"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>重新加载词库</span>
+            </button>
           </div>
         ) : result ? (
           <div className="space-y-5">
@@ -182,6 +217,28 @@ export function VocabAssessmentModal({
               </div>
             </div>
 
+            {submitMutation.isError && (
+              <div className="rounded-xl p-3 text-xs border border-red-500/30 bg-red-500/10 text-red-600 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span className="break-words">
+                    {submitMutation.error instanceof Error
+                      ? submitMutation.error.message
+                      : '提交评估失败，请重试'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    submitMutation.mutate({ answers, applyToProfile: true })
+                  }
+                  className="btn-secondary py-1 px-2.5 text-xs shrink-0"
+                >
+                  重试提交
+                </button>
+              </div>
+            )}
+
             <div className="grid grid-cols-3 gap-2.5">
               <button
                 type="button"
@@ -221,6 +278,7 @@ export function VocabAssessmentModal({
             </div>
           </div>
         ) : null}
+        </div>
       </div>
     </div>
   );

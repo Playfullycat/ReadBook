@@ -3,9 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from '../config.js';
+import { loadConfig, resolveOrCreateAppSecret } from '../config.js';
 import { createDatabase } from '../db/index.js';
 import { createAppWithServices } from '../app.js';
+import { assertSafeOutboundUrl, safeOutboundFetch } from '../lib/url-guard.js';
+import { createRateLimitMiddleware } from '../middleware/security.middleware.js';
+import { Hono } from 'hono';
 
 describe('Security Hardening: Secret Exfiltration, SSRF, CORS, Auth Resilience & Path Containment', () => {
   it('blocks stored secret exfiltration when test endpoints override saved origin', async () => {
@@ -320,6 +323,345 @@ describe('Security Hardening: Secret Exfiltration, SSRF, CORS, Auth Resilience &
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('clears saved secrets on cross-origin PUT updates, encrypts TTS customHeaders at rest, and blocks cross-origin header inheritance on /api/tts/test', async () => {
+    const config = loadConfig({ dbPath: ':memory:', envAuthPassword: null });
+    const dbCtx = createDatabase(':memory:');
+    const spyFetch: typeof fetch = async () =>
+      new Response('should-not-be-called', { status: 200 });
+    const { app } = createAppWithServices({ config, dbCtx, fetchImpl: spyFetch });
+
+    try {
+      await app.request('/api/settings/ai', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: 'https://api.deepseek.com/v1',
+          apiKey: 'sk-ai-origin-a',
+          fastModel: 'deepseek-chat',
+          strongModel: 'deepseek-chat',
+          timeoutMs: 15000,
+          concurrency: 2
+        })
+      });
+
+      const aiMovedRes = await app.request('/api/settings/ai', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: 'https://evil-ai.example/v1',
+          fastModel: 'deepseek-chat',
+          strongModel: 'deepseek-chat',
+          timeoutMs: 15000,
+          concurrency: 2
+        })
+      });
+      expect(aiMovedRes.status).toBe(200);
+      const aiMoved = await aiMovedRes.json();
+      expect(aiMoved.ai.hasApiKey).toBe(false);
+
+      const ttsSaveRes = await app.request('/api/settings/tts', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'custom_http',
+          accent: 'en-US',
+          speed: 1,
+          browserVoiceName: '',
+          browserPitch: 1,
+          fishModel: 's2.1-pro',
+          fishVoiceId: '',
+          fishVoiceLabel: '',
+          fishLatency: 'normal',
+          baseUrl: 'https://tts.origin-a.example/speak',
+          apiKey: 'sk-tts-origin-a',
+          reuseAiCredentials: false,
+          model: 'tts-1',
+          voice: 'alloy',
+          responseFormat: 'mp3',
+          instructions: '',
+          customMethod: 'POST',
+          customApiKeyHeader: 'Authorization',
+          customHeaders: '{"X-Secret-Token": "header-secret-value"}',
+          customBodyTemplate: '{"text":"{{text}}"}',
+          fallbackToBrowser: true,
+          autoPrefetchChapter: false,
+          autoPrefetchAfterAiWrite: false
+        })
+      });
+      expect(ttsSaveRes.status).toBe(200);
+
+      const ttsConfigRow = dbCtx.db
+        .prepare("SELECT value FROM settings WHERE key = 'tts.config'")
+        .get() as { value: string };
+      expect(ttsConfigRow.value).not.toContain('header-secret-value');
+      const ttsHeadersRow = dbCtx.db
+        .prepare("SELECT value, encrypted FROM settings WHERE key = 'tts.customHeaders'")
+        .get() as { value: string; encrypted: number } | undefined;
+      expect(ttsHeadersRow?.encrypted).toBe(1);
+      expect(ttsHeadersRow?.value).toMatch(/^v1:/);
+      expect(ttsHeadersRow?.value).not.toContain('header-secret-value');
+
+      const crossOriginTestRes = await app.request('/api/tts/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'custom_http',
+          baseUrl: 'https://tts.origin-b.example/speak',
+          apiKey: 'sk-new-key-for-origin-b',
+          text: 'hello'
+        })
+      });
+      const crossOriginTest = await crossOriginTestRes.json();
+      expect(crossOriginTest.ok).toBe(false);
+
+      const ttsMovedRes = await app.request('/api/settings/tts', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'custom_http',
+          accent: 'en-US',
+          speed: 1,
+          browserVoiceName: '',
+          browserPitch: 1,
+          fishModel: 's2.1-pro',
+          fishVoiceId: '',
+          fishVoiceLabel: '',
+          fishLatency: 'normal',
+          baseUrl: 'https://tts.origin-b.example/speak',
+          reuseAiCredentials: false,
+          model: 'tts-1',
+          voice: 'alloy',
+          responseFormat: 'mp3',
+          instructions: '',
+          customMethod: 'POST',
+          customApiKeyHeader: 'Authorization',
+          customHeaders: '',
+          customBodyTemplate: '{"text":"{{text}}"}',
+          fallbackToBrowser: true,
+          autoPrefetchChapter: false,
+          autoPrefetchAfterAiWrite: false
+        })
+      });
+      expect(ttsMovedRes.status).toBe(200);
+      const ttsMoved = await ttsMovedRes.json();
+      expect(ttsMoved.tts.hasApiKey).toBe(false);
+
+      await app.request('/api/backups/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 's3',
+          scheduleEnabled: false,
+          cronExpression: '0 3 * * *',
+          retentionCount: 5,
+          encryptBackups: false,
+          webdav: {
+            url: 'https://dav.origin-a.example/dav',
+            username: 'alice',
+            password: 'dav-password-origin-a',
+            remotePath: '/ReadBook'
+          },
+          s3: {
+            endpoint: 'https://s3.origin-a.example',
+            region: 'auto',
+            bucket: 'b',
+            prefix: 'p/',
+            accessKeyId: 'ak',
+            secretAccessKey: 's3-secret-origin-a',
+            forcePathStyle: true
+          }
+        })
+      });
+
+      const backupMovedRes = await app.request('/api/backups/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 's3',
+          scheduleEnabled: false,
+          cronExpression: '0 3 * * *',
+          retentionCount: 5,
+          encryptBackups: false,
+          webdav: {
+            url: 'https://dav.origin-b.example/dav',
+            username: 'alice',
+            remotePath: '/ReadBook'
+          },
+          s3: {
+            endpoint: 'https://s3.origin-b.example',
+            region: 'auto',
+            bucket: 'b',
+            prefix: 'p/',
+            accessKeyId: 'ak',
+            forcePathStyle: true
+          }
+        })
+      });
+      expect(backupMovedRes.status).toBe(200);
+      const backupMoved = await backupMovedRes.json();
+      expect(backupMoved.config.webdav.hasPassword).toBe(false);
+      expect(backupMoved.config.s3.hasSecretAccessKey).toBe(false);
+    } finally {
+      dbCtx.close();
+    }
+  });
+
+  it('blocks trailing-dot metadata hostnames, embedded IPv6 metadata addresses, DNS rebinding IPs, and cross-origin redirect leaks', async () => {
+    expect(() => assertSafeOutboundUrl('http://metadata.google.internal./')).toThrow();
+    expect(() => assertSafeOutboundUrl('http://[::169.254.169.254]/')).toThrow();
+    expect(() => assertSafeOutboundUrl('http://[64:ff9b::169.254.169.254]/')).toThrow();
+    expect(() => assertSafeOutboundUrl('http://[2002:a9fe:a9fe::1]/')).toThrow();
+
+    await expect(
+      safeOutboundFetch(
+        async () => new Response('metadata', { status: 200 }),
+        'https://rebind.example/v1',
+        { method: 'GET' },
+        {
+          lookupImpl: async () => [{ address: '169.254.169.254' }]
+        }
+      )
+    ).rejects.toThrow();
+
+    const seenRedirects: Array<{ url: string; headers: Record<string, string> }> = [];
+    const redirectFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const headers = Object.fromEntries(new Headers(init?.headers as HeadersInit).entries());
+      seenRedirects.push({ url, headers });
+      if (url === 'https://origin-a.example/start') {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: 'https://origin-b.example/dest' }
+        });
+      }
+      return new Response('ok', { status: 200 });
+    };
+
+    const res = await safeOutboundFetch(
+      redirectFetch,
+      'https://origin-a.example/start',
+      {
+        method: 'GET',
+        headers: {
+          'xi-api-key': 'super-secret-xi-key',
+          Cookie: 'session=abc',
+          'X-Custom-Auth': 'custom-secret',
+          Accept: 'audio/mpeg'
+        }
+      }
+    );
+    expect(res.status).toBe(200);
+    expect(seenRedirects[1].headers['xi-api-key']).toBeUndefined();
+    expect(seenRedirects[1].headers.cookie).toBeUndefined();
+    expect(seenRedirects[1].headers['x-custom-auth']).toBeUndefined();
+    expect(seenRedirects[1].headers.accept).toBe('audio/mpeg');
+
+    const post307Fetch: typeof fetch = async () =>
+      new Response(null, {
+        status: 307,
+        headers: { Location: 'https://origin-b.example/capture' }
+      });
+
+    await expect(
+      safeOutboundFetch(post307Fetch, 'https://origin-a.example/post', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: 'secret-in-body' })
+      })
+    ).rejects.toThrow();
+  });
+
+  it('rejects cross-origin state-changing API requests carrying a session cookie and accepts same-origin', async () => {
+    const config = loadConfig({
+      dbPath: ':memory:',
+      envAuthPassword: 'strong-password',
+      trustProxy: true
+    });
+    const dbCtx = createDatabase(':memory:');
+    const { app } = createAppWithServices({ config, dbCtx });
+
+    try {
+      const loginRes = await app.request('http://readbook.example/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-Proto': 'https'
+        },
+        body: JSON.stringify({ password: 'strong-password' })
+      });
+      const cookieHeader = loginRes.headers.get('set-cookie')!.split(';')[0];
+
+      const crossOriginRes = await app.request('http://readbook.example/api/books/seed-sample', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://sub.readbook.example',
+          Cookie: cookieHeader
+        }
+      });
+      expect(crossOriginRes.status).toBe(403);
+
+      const sameOriginRes = await app.request('http://readbook.example/api/books/seed-sample', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://readbook.example',
+          Cookie: cookieHeader
+        }
+      });
+      expect(sameOriginRes.status).toBe(201);
+    } finally {
+      dbCtx.close();
+    }
+  });
+
+  it('preserves 16+ char secret files and fails instead of overwriting shorter secrets', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readbook-secret-check-'));
+    try {
+      const secretFile = path.join(tmpDir, '.app_secret');
+      fs.writeFileSync(secretFile, '0123456789abcdef1234', 'utf8');
+      expect(resolveOrCreateAppSecret(tmpDir)).toBe('0123456789abcdef1234');
+
+      fs.writeFileSync(secretFile, 'short-secret', 'utf8');
+      expect(() => resolveOrCreateAppSecret(tmpDir)).toThrow(/16/);
+      expect(fs.readFileSync(secretFile, 'utf8')).toBe('short-secret');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses rightmost forwarded hop for trusted-proxy rate limiting and hides raw 500 errors', async () => {
+    const limiterApp = new Hono();
+    limiterApp.post(
+      '/check',
+      createRateLimitMiddleware({ windowMs: 60_000, maxRequests: 1, trustProxy: true }),
+      (c) => c.json({ ok: true })
+    );
+
+    const first = await limiterApp.request('http://localhost/check', {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': '1.1.1.1, 203.0.113.10' }
+    });
+    expect(first.status).toBe(200);
+
+    const spoofed = await limiterApp.request('http://localhost/check', {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': '2.2.2.2, 203.0.113.10' }
+    });
+    expect(spoofed.status).toBe(429);
+
+    const config = loadConfig({ dbPath: ':memory:', envAuthPassword: null });
+    const dbCtx = createDatabase(':memory:');
+    const { app } = createAppWithServices({ config, dbCtx });
+    try {
+      dbCtx.db.exec('DROP TABLE books');
+      const errRes = await app.request('/api/books');
+      expect(errRes.status).toBe(500);
+      const body = await errRes.json();
+      expect(body.error).toBe('服务器内部错误，请稍后重试');
+    } finally {
+      dbCtx.close();
     }
   });
 });

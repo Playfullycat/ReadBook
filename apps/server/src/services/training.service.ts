@@ -511,9 +511,10 @@ Return STRICT JSON ONLY:
         }
       }
 
-      // Fallback to built-in curated daily passage bank (rotates daily)
       if (passageSentences.length < 3) {
-        const dayIndex = Math.floor(Date.now() / (24 * 60 * 60 * 1000)) % CURATED_DAILY_PASSAGES.length;
+        const dayIndex =
+          Math.floor(Date.parse(`${todayKey}T00:00:00Z`) / 86_400_000) %
+          CURATED_DAILY_PASSAGES.length;
         const curated = CURATED_DAILY_PASSAGES[dayIndex];
         passageTitle = curated.title;
         passageSentences = [];
@@ -622,6 +623,16 @@ Return STRICT JSON ONLY:
   } {
     const id = crypto.randomUUID();
     const dateKey = formatLocalDateKey();
+    const validBookId =
+      input.bookId &&
+      this.dbCtx.db.prepare('SELECT 1 FROM books WHERE id = ?').get(input.bookId)
+        ? input.bookId
+        : null;
+    const validChapterId =
+      input.chapterId &&
+      this.dbCtx.db.prepare('SELECT 1 FROM chapters WHERE id = ?').get(input.chapterId)
+        ? input.chapterId
+        : null;
 
     this.dbCtx.db
       .prepare(
@@ -633,8 +644,8 @@ Return STRICT JSON ONLY:
       .run(
         id,
         input.type,
-        input.bookId ?? null,
-        input.chapterId ?? null,
+        validBookId,
+        validChapterId,
         dateKey,
         input.durationSec,
         input.wpmScore,
@@ -643,23 +654,23 @@ Return STRICT JSON ONLY:
         input.details ? JSON.stringify(input.details) : null
       );
 
-    if (input.type === 'pre_reading' && input.chapterId) {
+    if (input.type === 'pre_reading' && validChapterId) {
       this.dbCtx.db
         .prepare(
           `UPDATE chapters
            SET pre_reading_done = 1, updated_at = datetime('now')
            WHERE id = ?`
         )
-        .run(input.chapterId);
+        .run(validChapterId);
     }
 
     const overview = this.getDailyOverview();
     const session = overview.recentSessions.find((s) => s.id === id) ?? {
       id,
       type: input.type,
-      bookId: input.bookId ?? null,
+      bookId: validBookId,
       bookTitle: null,
-      chapterId: input.chapterId ?? null,
+      chapterId: validChapterId,
       chapterIndex: null,
       chapterTitle: null,
       dateKey,
@@ -680,10 +691,19 @@ Return STRICT JSON ONLY:
     const allSessions = this.dbCtx.db
       .prepare(
         `SELECT
-           t.*,
+           t.id,
+           t.type,
+           t.book_id,
            b.title AS book_title,
+           t.chapter_id,
            c.chapter_index AS chapter_index,
-           c.title AS chapter_title
+           c.title AS chapter_title,
+           t.date_key,
+           t.duration_sec,
+           t.wpm_score,
+           t.chunk_accuracy,
+           t.phrases_reviewed,
+           t.completed_at
          FROM training_sessions t
          LEFT JOIN books b ON b.id = t.book_id
          LEFT JOIN chapters c ON c.id = t.chapter_id
@@ -744,10 +764,9 @@ Return STRICT JSON ONLY:
 
     const completedToday = byDate.has(todayKey);
 
-    // Current streak (consecutive days up to today, or up to yesterday if today not yet done)
     let currentStreak = 0;
     const startOffset = completedToday ? 0 : -1;
-    for (let offset = startOffset; offset >= -365; offset--) {
+    for (let offset = startOffset; ; offset--) {
       const key = formatLocalDateKey(addDays(today, offset));
       if (byDate.has(key)) {
         currentStreak++;

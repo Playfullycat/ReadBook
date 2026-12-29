@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -20,6 +21,14 @@ export function resolveContainedPath(baseDir: string, ...segments: string[]): st
   return isPathInsideDir(resolvedBase, resolvedTarget) ? resolvedTarget : null;
 }
 
+function normalizeHostname(url: URL): string {
+  return url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+}
+
+function effectivePort(url: URL): string {
+  return url.port || (url.protocol === 'https:' ? '443' : url.protocol === 'http:' ? '80' : '');
+}
+
 export function isSameUrlOrigin(candidateUrl: string, savedUrl: string): boolean {
   const a = candidateUrl.trim();
   const b = savedUrl.trim();
@@ -27,22 +36,57 @@ export function isSameUrlOrigin(candidateUrl: string, savedUrl: string): boolean
   try {
     const ua = new URL(a);
     const ub = new URL(b);
-    return ua.protocol === ub.protocol && ua.host.toLowerCase() === ub.host.toLowerCase();
+    return (
+      ua.protocol === ub.protocol &&
+      normalizeHostname(ua) === normalizeHostname(ub) &&
+      effectivePort(ua) === effectivePort(ub)
+    );
   } catch {
     return false;
   }
 }
 
+function hexPairToIpv4(hiHex: string, loHex: string): string {
+  const hi = Number.parseInt(hiHex, 16);
+  const lo = Number.parseInt(loHex, 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+function extractEmbeddedIpv4(ip: string): string | null {
+  const dotted =
+    /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip) ??
+    /^::(\d+\.\d+\.\d+\.\d+)$/i.exec(ip) ??
+    /^64:ff9b::(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (dotted) {
+    return dotted[1];
+  }
+
+  const hex =
+    /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip) ??
+    /^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip) ??
+    /^64:ff9b::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip) ??
+    /^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/i.exec(ip);
+  if (hex) {
+    return hexPairToIpv4(hex[1], hex[2]);
+  }
+
+  return null;
+}
+
+const ALIBABA_CLOUD_IMDS_IPV4 = '100.100.100.200';
+const AWS_EC2_IMDS_IPV6 = 'fd00:ec2::254';
+
 function isMetadataOrBlockedIp(ip: string, allowPrivateNetwork: boolean): boolean {
   const lower = ip.toLowerCase();
-  const v4MappedMatch = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(lower);
-  const normalizedIp = v4MappedMatch ? v4MappedMatch[1] : lower;
+  const embeddedIpv4 = extractEmbeddedIpv4(lower);
+  if (embeddedIpv4) {
+    return isMetadataOrBlockedIp(embeddedIpv4, allowPrivateNetwork);
+  }
 
-  if (net.isIPv4(normalizedIp)) {
-    const parts = normalizedIp.split('.').map((n) => Number(n));
+  if (net.isIPv4(lower)) {
+    const parts = lower.split('.').map((n) => Number(n));
     const [a, b] = parts;
-    // 0.0.0.0/8, 169.254.0.0/16 (link-local + AWS/GCP/Azure IMDS), 100.100.100.200 (Alibaba Cloud IMDS)
-    if (a === 0 || (a === 169 && b === 254) || normalizedIp === '100.100.100.200') {
+    if (a === 0 || (a === 169 && b === 254) || lower === ALIBABA_CLOUD_IMDS_IPV4) {
       return true;
     }
     if (!allowPrivateNetwork) {
@@ -59,31 +103,19 @@ function isMetadataOrBlockedIp(ip: string, allowPrivateNetwork: boolean): boolea
     return false;
   }
 
-  const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(normalizedIp);
-  if (hexMapped) {
-    const hi = Number.parseInt(hexMapped[1], 16);
-    const lo = Number.parseInt(hexMapped[2], 16);
-    const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    return isMetadataOrBlockedIp(dotted, allowPrivateNetwork);
-  }
-
-  if (net.isIPv6(normalizedIp)) {
+  if (net.isIPv6(lower)) {
     if (
-      normalizedIp === '::' ||
-      normalizedIp.startsWith('fe8') ||
-      normalizedIp.startsWith('fe9') ||
-      normalizedIp.startsWith('fea') ||
-      normalizedIp.startsWith('feb') ||
-      normalizedIp === 'fd00:ec2::254'
+      lower === '::' ||
+      lower.startsWith('fe8') ||
+      lower.startsWith('fe9') ||
+      lower.startsWith('fea') ||
+      lower.startsWith('feb') ||
+      lower === AWS_EC2_IMDS_IPV6
     ) {
       return true;
     }
     if (!allowPrivateNetwork) {
-      if (
-        normalizedIp === '::1' ||
-        normalizedIp.startsWith('fc') ||
-        normalizedIp.startsWith('fd')
-      ) {
+      if (lower === '::1' || lower.startsWith('fc') || lower.startsWith('fd')) {
         return true;
       }
     }
@@ -97,6 +129,11 @@ const BLOCKED_METADATA_HOSTS = new Set([
   'metadata',
   'instance-data'
 ]);
+
+const SAFE_CROSS_ORIGIN_HEADERS =
+  /^(accept|accept-encoding|accept-language|content-type|user-agent)$/i;
+
+export type OutboundLookupFn = (hostname: string) => Promise<Array<{ address: string }>>;
 
 export function assertSafeOutboundUrl(
   rawUrl: string,
@@ -114,7 +151,7 @@ export function assertSafeOutboundUrl(
     throw new Error('仅支持 http:// 或 https:// 接口协议');
   }
 
-  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const host = normalizeHostname(parsed);
   if (!host || BLOCKED_METADATA_HOSTS.has(host)) {
     throw new Error('目标地址受安全策略限制，禁止访问元数据或内部保留主机');
   }
@@ -128,6 +165,23 @@ export function assertSafeOutboundUrl(
   }
 
   return parsed;
+}
+
+async function assertResolvedHostSafe(
+  parsed: URL,
+  allowPrivate: boolean,
+  lookupFn: OutboundLookupFn
+): Promise<void> {
+  const host = normalizeHostname(parsed);
+  if (net.isIP(host) !== 0) {
+    return;
+  }
+  const records = await lookupFn(host);
+  for (const record of records) {
+    if (isMetadataOrBlockedIp(record.address, allowPrivate)) {
+      throw new Error('目标域名解析到了受安全策略限制的内部或元数据 IP');
+    }
+  }
 }
 
 function toHeaderRecord(raw: HeadersInit | undefined): Record<string, string> {
@@ -145,12 +199,28 @@ export async function safeOutboundFetch(
   fetchImpl: typeof fetch,
   targetUrl: string,
   init: RequestInit,
-  options: { allowPrivateNetwork?: boolean; maxRedirects?: number } = {}
+  options: {
+    allowPrivateNetwork?: boolean;
+    maxRedirects?: number;
+    lookupImpl?: OutboundLookupFn;
+  } = {}
 ): Promise<Response> {
+  const allowPrivate = options.allowPrivateNetwork ?? true;
   const maxRedirects = options.maxRedirects ?? 3;
-  let currentUrl = assertSafeOutboundUrl(targetUrl, options).toString();
+  const lookupFn: OutboundLookupFn | null =
+    options.lookupImpl ??
+    (fetchImpl === globalThis.fetch
+      ? (hostname) => dns.promises.lookup(hostname, { all: true, verbatim: true })
+      : null);
+
+  const initialParsed = assertSafeOutboundUrl(targetUrl, options);
+  if (lookupFn) {
+    await assertResolvedHostSafe(initialParsed, allowPrivate, lookupFn);
+  }
+
+  let currentUrl = initialParsed.toString();
   let currentHeaders = toHeaderRecord(init.headers as HeadersInit | undefined);
-  let currentMethod = init.method ?? 'GET';
+  let currentMethod = (init.method ?? 'GET').toUpperCase();
   let currentBody = init.body;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
@@ -167,11 +237,23 @@ export async function safeOutboundFetch(
       if (!location || hop === maxRedirects) {
         return res;
       }
+      await res.body?.cancel().catch(() => undefined);
       const nextUrl = new URL(location, currentUrl).toString();
-      assertSafeOutboundUrl(nextUrl, options);
+      const nextParsed = assertSafeOutboundUrl(nextUrl, options);
+      if (lookupFn) {
+        await assertResolvedHostSafe(nextParsed, allowPrivate, lookupFn);
+      }
       if (!isSameUrlOrigin(nextUrl, currentUrl)) {
+        if (
+          (res.status === 307 || res.status === 308) &&
+          currentBody !== undefined &&
+          currentMethod !== 'GET' &&
+          currentMethod !== 'HEAD'
+        ) {
+          throw new Error('安全策略拒绝跨源 307/308 重定向转发请求体');
+        }
         for (const key of Object.keys(currentHeaders)) {
-          if (/^(authorization|x-api-key|api-key)$/i.test(key)) {
+          if (!SAFE_CROSS_ORIGIN_HEADERS.test(key)) {
             delete currentHeaders[key];
           }
         }
@@ -179,6 +261,11 @@ export async function safeOutboundFetch(
       if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === 'POST')) {
         currentMethod = 'GET';
         currentBody = undefined;
+        for (const key of Object.keys(currentHeaders)) {
+          if (/^(content-type|content-length)$/i.test(key)) {
+            delete currentHeaders[key];
+          }
+        }
       }
       currentUrl = nextUrl;
       continue;

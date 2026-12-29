@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AI_PROVIDER_PRESETS,
@@ -16,6 +17,8 @@ import {
 import {
   Brain,
   Cpu,
+  Eye,
+  EyeOff,
   KeyRound,
   CheckCircle2,
   AlertCircle,
@@ -27,6 +30,7 @@ import {
   Server,
   Sparkles,
   Trash2,
+  Volume2,
   Zap
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -49,6 +53,27 @@ const DELIMITER_STYLES: Array<{ id: ChunkDelimiterStyle; label: string; sample: 
   { id: 'gap', label: '宽间距', sample: 'A    B' },
   { id: 'card', label: '意群微块', sample: '[A] [B]' }
 ];
+
+const DELIMITER_PREVIEW_LABELS: Record<ChunkDelimiterStyle, string> = {
+  slash: '斜杠分隔',
+  pipe: '竖线分隔',
+  gap: '间距留白',
+  card: '胶囊色块'
+};
+
+const SETTINGS_TABS = [
+  { id: 'ai', label: 'AI 模型', icon: Cpu },
+  { id: 'tts', label: '朗读语音', icon: Volume2 },
+  { id: 'reader', label: '阅读排版', icon: SlidersHorizontal },
+  { id: 'learner', label: '词汇画像', icon: GraduationCap },
+  { id: 'system', label: '安全与系统', icon: ShieldCheck }
+] as const;
+
+type SettingsTabId = (typeof SETTINGS_TABS)[number]['id'];
+
+function parseSettingsTab(raw: string | null): SettingsTabId {
+  return SETTINGS_TABS.some((t) => t.id === raw) ? (raw as SettingsTabId) : 'ai';
+}
 
 const PREVIEW_CHUNKS = [
   {
@@ -75,9 +100,29 @@ const PREVIEW_CHUNKS = [
   }
 ];
 
+function aiDraftFp(fields: {
+  baseUrl: string;
+  fastModel: string;
+  strongModel: string;
+  fastReasoningEffort: AiReasoningEffort;
+  strongReasoningEffort: AiReasoningEffort;
+  timeoutMs: number;
+  concurrency: number;
+}): string {
+  return JSON.stringify(fields);
+}
+
 export function SettingsPage() {
   const queryClient = useQueryClient();
   const { setTheme } = useThemeStore();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab = parseSettingsTab(searchParams.get('tab'));
+
+  const selectTab = (nextTab: SettingsTabId) => {
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', nextTab);
+    setSearchParams(next, { replace: true });
+  };
 
   const settingsQuery = useQuery({
     queryKey: ['settings'],
@@ -89,9 +134,13 @@ export function SettingsPage() {
     queryFn: api.getHealth
   });
 
-  // AI Form State
   const [baseUrl, setBaseUrl] = useState('https://api.deepseek.com/v1');
   const [apiKeyInput, setApiKeyInput] = useState('');
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [ttsDirty, setTtsDirty] = useState(false);
+  const [syncedAiFp, setSyncedAiFp] = useState('');
+  const [syncedReaderFp, setSyncedReaderFp] = useState('');
+  const [syncedVocabFp, setSyncedVocabFp] = useState('');
   const [fastModel, setFastModel] = useState('deepseek-chat');
   const [strongModel, setStrongModel] = useState('deepseek-chat');
   const [fastReasoningEffort, setFastReasoningEffort] = useState<AiReasoningEffort>('auto');
@@ -108,15 +157,14 @@ export function SettingsPage() {
   const [testResult, setTestResult] = useState<AiTestResult | null>(null);
   const [testingTarget, setTestingTarget] = useState<'fast' | 'strong' | null>(null);
 
-  // Reader Preferences State
   const [reader, setReader] = useState<ReaderSettings>(DEFAULT_READER_SETTINGS);
   const [readerSaved, setReaderSaved] = useState(false);
+  const [readerErrorMsg, setReaderErrorMsg] = useState<string | null>(null);
 
-  // Vocab Profile State
   const [vocab, setVocab] = useState<VocabProfile>(DEFAULT_VOCAB_PROFILE);
   const [vocabSaved, setVocabSaved] = useState(false);
+  const [vocabErrorMsg, setVocabErrorMsg] = useState<string | null>(null);
 
-  // Security Password State
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [securityMsg, setSecurityMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -124,44 +172,124 @@ export function SettingsPage() {
   const syncedAiRef = useRef('');
   const syncedReaderRef = useRef('');
   const syncedVocabRef = useRef('');
+  const aiFormRef = useRef({
+    baseUrl,
+    fastModel,
+    strongModel,
+    fastReasoningEffort,
+    strongReasoningEffort,
+    timeoutMs,
+    concurrency
+  });
+  aiFormRef.current = {
+    baseUrl,
+    fastModel,
+    strongModel,
+    fastReasoningEffort,
+    strongReasoningEffort,
+    timeoutMs,
+    concurrency
+  };
+  const readerFormRef = useRef(reader);
+  readerFormRef.current = reader;
+  const vocabFormRef = useRef(vocab);
+  vocabFormRef.current = vocab;
 
   useEffect(() => {
     if (!settingsQuery.data) return;
     const s = settingsQuery.data;
 
-    const aiFp = JSON.stringify(s.ai);
-    if (aiFp !== syncedAiRef.current) {
+    const serverAi = {
+      baseUrl: s.ai.baseUrl,
+      fastModel: s.ai.fastModel,
+      strongModel: s.ai.strongModel,
+      fastReasoningEffort: s.ai.fastReasoningEffort ?? 'auto',
+      strongReasoningEffort: s.ai.strongReasoningEffort ?? 'auto',
+      timeoutMs: s.ai.timeoutMs,
+      concurrency: s.ai.concurrency
+    };
+    const aiFp = aiDraftFp(serverAi);
+    const currentAiFp = aiDraftFp(aiFormRef.current);
+    if (
+      syncedAiRef.current === '' ||
+      (aiFp !== syncedAiRef.current && currentAiFp === syncedAiRef.current)
+    ) {
       syncedAiRef.current = aiFp;
-      setBaseUrl(s.ai.baseUrl);
-      setFastModel(s.ai.fastModel);
-      setStrongModel(s.ai.strongModel);
-      setFastReasoningEffort(s.ai.fastReasoningEffort ?? 'auto');
-      setStrongReasoningEffort(s.ai.strongReasoningEffort ?? 'auto');
-      setTimeoutMs(s.ai.timeoutMs);
-      setConcurrency(s.ai.concurrency);
+      setSyncedAiFp(aiFp);
+      setBaseUrl(serverAi.baseUrl);
+      setFastModel(serverAi.fastModel);
+      setStrongModel(serverAi.strongModel);
+      setFastReasoningEffort(serverAi.fastReasoningEffort);
+      setStrongReasoningEffort(serverAi.strongReasoningEffort);
+      setTimeoutMs(serverAi.timeoutMs);
+      setConcurrency(serverAi.concurrency);
     }
 
     const readerFp = JSON.stringify(s.reader);
-    if (readerFp !== syncedReaderRef.current) {
+    const currentReaderFp = JSON.stringify(readerFormRef.current);
+    if (
+      syncedReaderRef.current === '' ||
+      (readerFp !== syncedReaderRef.current && currentReaderFp === syncedReaderRef.current)
+    ) {
       syncedReaderRef.current = readerFp;
+      setSyncedReaderFp(readerFp);
       setReader(s.reader);
       setTheme(s.reader.theme);
+    } else if (readerFp !== syncedReaderRef.current) {
+      const prevSynced = JSON.parse(syncedReaderRef.current) as ReaderSettings;
+      const themeOnlyChanged =
+        s.reader.theme !== prevSynced.theme &&
+        JSON.stringify({ ...prevSynced, theme: '' }) === JSON.stringify({ ...s.reader, theme: '' });
+      if (themeOnlyChanged) {
+        const nextReaderFp = JSON.stringify({ ...prevSynced, theme: s.reader.theme });
+        syncedReaderRef.current = nextReaderFp;
+        setSyncedReaderFp(nextReaderFp);
+        setReader((prev) => ({ ...prev, theme: s.reader.theme }));
+        setTheme(s.reader.theme);
+      }
     }
 
     const vocabFp = JSON.stringify(s.vocabProfile);
-    if (vocabFp !== syncedVocabRef.current) {
+    const currentVocabFp = JSON.stringify(vocabFormRef.current);
+    if (
+      syncedVocabRef.current === '' ||
+      (vocabFp !== syncedVocabRef.current && currentVocabFp === syncedVocabRef.current)
+    ) {
       syncedVocabRef.current = vocabFp;
+      setSyncedVocabFp(vocabFp);
       setVocab(s.vocabProfile);
     }
   }, [settingsQuery.data, setTheme]);
 
   const saveAiMutation = useMutation({
     mutationFn: api.updateAiSettings,
-    onSuccess: (updated) => {
+    onSuccess: (updated, vars) => {
       queryClient.setQueryData(['settings'], updated);
-      setApiKeyInput('');
+      if (!vars.clearApiKey) {
+        const nextAi = {
+          baseUrl: updated.ai.baseUrl,
+          fastModel: updated.ai.fastModel,
+          strongModel: updated.ai.strongModel,
+          fastReasoningEffort: updated.ai.fastReasoningEffort ?? 'auto',
+          strongReasoningEffort: updated.ai.strongReasoningEffort ?? 'auto',
+          timeoutMs: updated.ai.timeoutMs,
+          concurrency: updated.ai.concurrency
+        };
+        const nextAiFp = aiDraftFp(nextAi);
+        syncedAiRef.current = nextAiFp;
+        setSyncedAiFp(nextAiFp);
+        setBaseUrl(nextAi.baseUrl);
+        setFastModel(nextAi.fastModel);
+        setStrongModel(nextAi.strongModel);
+        setFastReasoningEffort(nextAi.fastReasoningEffort);
+        setStrongReasoningEffort(nextAi.strongReasoningEffort);
+        setTimeoutMs(nextAi.timeoutMs);
+        setConcurrency(nextAi.concurrency);
+        setApiKeyInput('');
+        setShowApiKey(false);
+      }
       setAiErrorMsg(null);
-      setAiSaveMsg('AI 接口配置已安全加密保存');
+      setAiSaveMsg(vars.clearApiKey ? '已清除保存的 API Key' : 'AI 接口配置已安全加密保存');
       setTimeout(() => setAiSaveMsg(null), 3500);
     },
     onError: (err) => {
@@ -173,19 +301,37 @@ export function SettingsPage() {
   const saveReaderMutation = useMutation({
     mutationFn: api.updateReaderSettings,
     onSuccess: (updated) => {
+      const nextReaderFp = JSON.stringify(updated);
+      syncedReaderRef.current = nextReaderFp;
+      setSyncedReaderFp(nextReaderFp);
+      setReader(updated);
       setTheme(updated.theme);
+      setReaderErrorMsg(null);
       queryClient.invalidateQueries({ queryKey: ['settings'] });
       setReaderSaved(true);
       setTimeout(() => setReaderSaved(false), 2500);
+    },
+    onError: (err) => {
+      setReaderSaved(false);
+      setReaderErrorMsg(err instanceof Error ? err.message : '保存阅读偏好失败');
     }
   });
 
   const saveVocabMutation = useMutation({
     mutationFn: api.updateVocabProfile,
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      const nextVocabFp = JSON.stringify(updated);
+      syncedVocabRef.current = nextVocabFp;
+      setSyncedVocabFp(nextVocabFp);
+      setVocab(updated);
+      setVocabErrorMsg(null);
       queryClient.invalidateQueries({ queryKey: ['settings'] });
       setVocabSaved(true);
       setTimeout(() => setVocabSaved(false), 2500);
+    },
+    onError: (err) => {
+      setVocabSaved(false);
+      setVocabErrorMsg(err instanceof Error ? err.message : '保存词汇量画像失败');
     }
   });
 
@@ -225,15 +371,18 @@ export function SettingsPage() {
   };
 
   const handleClearKey = () => {
+    const persisted = settingsQuery.data?.ai;
+    if (!persisted) return;
+    setAiErrorMsg(null);
     saveAiMutation.mutate({
-      baseUrl,
+      baseUrl: persisted.baseUrl,
       clearApiKey: true,
-      fastModel,
-      strongModel,
-      fastReasoningEffort,
-      strongReasoningEffort,
-      timeoutMs,
-      concurrency
+      fastModel: persisted.fastModel,
+      strongModel: persisted.strongModel,
+      fastReasoningEffort: persisted.fastReasoningEffort ?? 'auto',
+      strongReasoningEffort: persisted.strongReasoningEffort ?? 'auto',
+      timeoutMs: persisted.timeoutMs,
+      concurrency: persisted.concurrency
     });
   };
 
@@ -318,9 +467,32 @@ export function SettingsPage() {
         ? 'font-reading-mono'
         : 'font-reading-sans';
 
+  const aiDirty =
+    syncedAiFp !== '' &&
+    (aiDraftFp({
+      baseUrl,
+      fastModel,
+      strongModel,
+      fastReasoningEffort,
+      strongReasoningEffort,
+      timeoutMs,
+      concurrency
+    }) !== syncedAiFp ||
+      apiKeyInput.trim().length > 0);
+  const readerDirty = syncedReaderFp !== '' && JSON.stringify(reader) !== syncedReaderFp;
+  const vocabDirty = syncedVocabFp !== '' && JSON.stringify(vocab) !== syncedVocabFp;
+  const systemDirty = currentPassword.length > 0 || newPassword.length > 0;
+
+  const tabDirty: Record<SettingsTabId, boolean> = {
+    ai: aiDirty,
+    tts: ttsDirty,
+    reader: readerDirty,
+    learner: vocabDirty,
+    system: systemDirty
+  };
+
   return (
-    <div className="space-y-7 pb-12">
-      {/* Page Header */}
+    <div className="space-y-6 pb-12">
       <header className="space-y-1.5">
         <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">系统设置</h1>
         <p className="text-sm text-secondary">
@@ -328,8 +500,63 @@ export function SettingsPage() {
         </p>
       </header>
 
-      {/* Section 1: AI Provider Settings */}
-      <section className="surface-card rounded-2xl p-6 space-y-5">
+      <div className="overflow-x-auto no-scrollbar -mx-1 px-1">
+        <div
+          role="tablist"
+          aria-label="设置分类"
+          className="inline-flex min-w-max gap-1 p-1 rounded-2xl border"
+          style={{
+            backgroundColor: 'var(--bg-subtle)',
+            borderColor: 'var(--border-subtle)'
+          }}
+        >
+          {SETTINGS_TABS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            const dirty = tabDirty[item.id];
+            return (
+              <button
+                key={item.id}
+                id={`settings-tab-${item.id}`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-controls={`settings-panel-${item.id}`}
+                onClick={() => selectTab(item.id)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                style={
+                  active
+                    ? {
+                        backgroundColor: 'var(--bg-surface)',
+                        color: 'var(--accent-primary)',
+                        boxShadow: '0 1px 2px rgba(0,0,0,0.06)'
+                      }
+                    : { color: 'var(--text-secondary)' }
+                }
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
+                {dirty && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ backgroundColor: 'var(--tone-warn)' }}
+                    title="有未保存的更改"
+                    aria-label="有未保存的更改"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div
+        id="settings-panel-ai"
+        role="tabpanel"
+        aria-labelledby="settings-tab-ai"
+        className={activeTab === 'ai' ? 'block' : 'hidden'}
+      >
+      <section className="surface-card rounded-2xl p-4 sm:p-6 space-y-5">
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
             <div
@@ -408,25 +635,37 @@ export function SettingsPage() {
                       type="button"
                       onClick={handleClearKey}
                       title="清除已保存的 API Key"
-                      className="text-muted hover:text-red-600 cursor-pointer ml-1"
+                      aria-label="清除已保存的 API Key"
+                      className="text-muted hover:text-red-600 cursor-pointer ml-1 p-0.5 rounded"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
                   </span>
                 )}
               </div>
-              <input
-                id="ai-api-key"
-                type="password"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder={
-                  aiPublic?.hasApiKey
-                    ? '留空则保持当前已加密密钥，或输入新密钥覆盖'
-                    : '输入 sk-...（本地 Ollama 可留空）'
-                }
-                className="input-editorial"
-              />
+              <div className="relative">
+                <input
+                  id="ai-api-key"
+                  type={showApiKey ? 'text' : 'password'}
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder={
+                    aiPublic?.hasApiKey
+                      ? '留空则保持当前已加密密钥，或输入新密钥覆盖'
+                      : '输入 sk-...（本地 Ollama 可留空）'
+                  }
+                  className="input-editorial pr-10"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowApiKey((v) => !v)}
+                  aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                  title={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-muted hover:text-primary cursor-pointer"
+                >
+                  {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -680,16 +919,29 @@ export function SettingsPage() {
           )}
         </form>
       </section>
+      </div>
 
-      {/* Section 2: TTS Voice & Custom Endpoint Settings */}
-      <TtsSettingsSection
-        ttsPublic={settingsQuery.data?.tts}
-        aiBaseUrl={aiPublic?.baseUrl}
-        aiHasApiKey={aiPublic?.hasApiKey}
-      />
+      <div
+        id="settings-panel-tts"
+        role="tabpanel"
+        aria-labelledby="settings-tab-tts"
+        className={activeTab === 'tts' ? 'block' : 'hidden'}
+      >
+        <TtsSettingsSection
+          ttsPublic={settingsQuery.data?.tts}
+          aiBaseUrl={aiPublic?.baseUrl}
+          aiHasApiKey={aiPublic?.hasApiKey}
+          onDirtyChange={setTtsDirty}
+        />
+      </div>
 
-      {/* Section 3: Chunk Reading Visual Preferences + Live Preview */}
-      <section className="surface-card rounded-2xl p-6 space-y-5">
+      <div
+        id="settings-panel-reader"
+        role="tabpanel"
+        aria-labelledby="settings-tab-reader"
+        className={activeTab === 'reader' ? 'block' : 'hidden'}
+      >
+      <section className="surface-card rounded-2xl p-4 sm:p-6 space-y-5">
         <div className="flex items-center gap-3">
           <div
             className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
@@ -705,17 +957,20 @@ export function SettingsPage() {
           </div>
         </div>
 
-        {/* Live Interactive Chunk Preview */}
         <div
-          className="rounded-xl p-5 border space-y-3"
+          className="rounded-xl p-3.5 sm:p-5 border space-y-3"
           style={{
             backgroundColor: 'var(--bg-canvas)',
             borderColor: 'var(--border-subtle)'
           }}
         >
-          <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-muted">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-muted">
             <span>实时意群排版预览（橙色高亮 = 自动识别的整体词组）</span>
-            <span>{reader.showChunkDelimiters ? `模式：${reader.chunkDelimiterStyle}` : '纯原文模式'}</span>
+            <span>
+              {reader.showChunkDelimiters
+                ? `切分样式：${DELIMITER_PREVIEW_LABELS[reader.chunkDelimiterStyle]}`
+                : '纯原文模式'}
+            </span>
           </div>
 
           <div
@@ -955,11 +1210,14 @@ export function SettingsPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             disabled={saveReaderMutation.isPending}
-            onClick={() => saveReaderMutation.mutate(reader)}
+            onClick={() => {
+              setReaderErrorMsg(null);
+              saveReaderMutation.mutate(reader);
+            }}
             className="btn-primary"
           >
             {saveReaderMutation.isPending ? (
@@ -974,11 +1232,18 @@ export function SettingsPage() {
               已保存阅读默认配置
             </span>
           )}
+          {readerErrorMsg && <span className="text-xs text-red-600">{readerErrorMsg}</span>}
         </div>
       </section>
+      </div>
 
-      {/* Section 3: Vocabulary Level Profile */}
-      <section className="surface-card rounded-2xl p-6 space-y-5">
+      <div
+        id="settings-panel-learner"
+        role="tabpanel"
+        aria-labelledby="settings-tab-learner"
+        className={activeTab === 'learner' ? 'block' : 'hidden'}
+      >
+      <section className="surface-card rounded-2xl p-4 sm:p-6 space-y-5">
         <div className="flex items-center gap-3">
           <div
             className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
@@ -994,7 +1259,7 @@ export function SettingsPage() {
           </div>
         </div>
 
-        <div className="grid sm:grid-cols-5 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-5 gap-2">
           {CEFR_PRESETS.map((preset) => {
             const active = vocab.cefrLevel === preset.level;
             return (
@@ -1069,11 +1334,14 @@ export function SettingsPage() {
           <span>AI 生成文章/小说时，优先自然融入词组本中待复习的词组</span>
         </label>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             disabled={saveVocabMutation.isPending}
-            onClick={() => saveVocabMutation.mutate(vocab)}
+            onClick={() => {
+              setVocabErrorMsg(null);
+              saveVocabMutation.mutate(vocab);
+            }}
             className="btn-primary"
           >
             <CheckCircle2 className="w-4 h-4" />
@@ -1084,15 +1352,21 @@ export function SettingsPage() {
               已保存词汇量配置
             </span>
           )}
+          {vocabErrorMsg && <span className="text-xs text-red-600">{vocabErrorMsg}</span>}
         </div>
       </section>
+      </div>
 
-      {/* Desktop / Mobile PWA Installation */}
-      <SettingsInstallCard />
+      <div
+        id="settings-panel-system"
+        role="tabpanel"
+        aria-labelledby="settings-tab-system"
+        className={activeTab === 'system' ? 'block space-y-6' : 'hidden'}
+      >
+        <SettingsInstallCard />
 
-      {/* Section 4: Security & System Diagnostics */}
-      <div className="grid lg:grid-cols-2 gap-6">
-        <section className="surface-card rounded-2xl p-6 space-y-4">
+        <div className="grid lg:grid-cols-2 gap-6">
+          <section className="surface-card rounded-2xl p-4 sm:p-6 space-y-4">
           <div className="flex items-center gap-3">
             <div
               className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
@@ -1191,7 +1465,7 @@ export function SettingsPage() {
           )}
         </section>
 
-        <section className="surface-card rounded-2xl p-6 space-y-4">
+        <section className="surface-card rounded-2xl p-4 sm:p-6 space-y-4">
           <div className="flex items-center gap-3">
             <div
               className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
@@ -1230,6 +1504,7 @@ export function SettingsPage() {
             </div>
           </dl>
         </section>
+      </div>
       </div>
     </div>
   );

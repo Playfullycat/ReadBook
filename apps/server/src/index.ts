@@ -51,22 +51,35 @@ async function shutdown(signal: string) {
   }, 5000);
   forceTimer.unref?.();
 
-  services.backupService.stopScheduler();
-  services.preprocessService.closeAllSseStreams();
-  await services.preprocessService.pauseAllAndDrain().catch(() => undefined);
-
   const rawServer = server as unknown as {
     close: (cb: () => void) => void;
+    closeIdleConnections?: () => void;
     closeAllConnections?: () => void;
   };
-  rawServer.closeAllConnections?.();
-  rawServer.close(() => {
-    clearTimeout(forceTimer);
-    try {
-      dbCtx.close();
-    } catch {}
-    process.exit(0);
+  const closePromise = new Promise<void>((resolve) => {
+    rawServer.close(() => resolve());
   });
+  rawServer.closeIdleConnections?.();
+
+  services.backupService.stopScheduler();
+  services.preprocessService.closeAllSseStreams();
+  services.ttsService.cancelAllPrefetchJobs();
+  await Promise.allSettled([
+    services.backupService.waitForIdle(),
+    services.preprocessService.pauseAllAndDrain(),
+    services.ttsService.waitForPrefetchIdle()
+  ]);
+
+  rawServer.closeAllConnections?.();
+  await Promise.race([
+    closePromise,
+    new Promise<void>((resolve) => setTimeout(resolve, 1000))
+  ]);
+  clearTimeout(forceTimer);
+  try {
+    dbCtx.close();
+  } catch {}
+  process.exit(0);
 }
 
 process.on('SIGINT', () => {

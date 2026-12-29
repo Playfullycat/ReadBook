@@ -362,4 +362,57 @@ describe('Offline & AI Word Roots Engine + Analysis / Vocab Integration', () => 
       dbCtx.close();
     }
   });
+
+  it('deduplicates concurrent AI word-root lookups and caches alias lemmas', async () => {
+    let aiCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      aiCalls += 1;
+      await new Promise((r) => setTimeout(r, 30));
+      return new Response(
+        JSON.stringify({
+          model: 'mock',
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  lemma: 'xyzzobase',
+                  origins: ['Greek'],
+                  etymology: 'Synthetic test etymology.',
+                  morphemes: [{ part: 'xyzzo', kind: 'root', origin: 'Greek', meaning: 'test' }],
+                  siblings: []
+                })
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const { dbCtx, services } = createTestEnv(fetchImpl);
+    try {
+      services.settingsService.updateAiSettings({
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        fastModel: 'mock-fast',
+        strongModel: 'mock-strong',
+        timeoutMs: 10000,
+        concurrency: 2
+      });
+
+      const [r1, r2] = await Promise.all([
+        services.wordRootsService.analyzeWithAi('xyzzovariant'),
+        services.wordRootsService.analyzeWithAi('xyzzovariant')
+      ]);
+      expect(aiCalls).toBe(1);
+      expect(r1.lemma).toBe('xyzzobase');
+      expect(r2.lemma).toBe('xyzzobase');
+
+      const cachedAgain = services.wordRootsService.lookupCachedOrOffline('xyzzovariant');
+      expect(cachedAgain).not.toBeNull();
+      expect(cachedAgain!.lemma).toBe('xyzzobase');
+    } finally {
+      dbCtx.close();
+    }
+  });
 });

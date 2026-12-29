@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { BookOpen, Lock, ArrowRight, AlertCircle } from 'lucide-react';
+import { BookOpen, Lock, ArrowRight, AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { api } from '../lib/api';
 
 interface AuthGateProps {
@@ -10,6 +10,7 @@ interface AuthGateProps {
 export function AuthGate({ children }: AuthGateProps) {
   const queryClient = useQueryClient();
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -44,7 +45,7 @@ export function AuthGate({ children }: AuthGateProps) {
           <button
             type="button"
             onClick={() => authQuery.refetch()}
-            className="btn-primary w-full"
+            className="btn-primary w-full min-h-10"
           >
             重新连接
           </button>
@@ -89,19 +90,34 @@ export function AuthGate({ children }: AuthGateProps) {
               <label htmlFor="unlock-password" className="block text-xs font-medium text-secondary">
                 访问密码
               </label>
-              <input
-                id="unlock-password"
-                type="password"
-                autoFocus
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="输入密码..."
-                className="input-editorial"
-              />
+              <div className="relative">
+                <input
+                  id="unlock-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoFocus
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="输入密码..."
+                  className="input-editorial min-h-10"
+                  style={{ paddingRight: '2.75rem' }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  className="min-w-10 min-h-10 inline-flex items-center justify-center rounded-lg text-muted hover:text-primary cursor-pointer absolute right-0.5 top-1/2 -translate-y-1/2"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
 
             {error && (
-              <div className="text-xs text-red-600 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
+              <div
+                role="alert"
+                className="text-xs bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2"
+                style={{ color: 'var(--tone-danger)' }}
+              >
                 {error}
               </div>
             )}
@@ -109,7 +125,7 @@ export function AuthGate({ children }: AuthGateProps) {
             <button
               type="submit"
               disabled={submitting || !password.trim()}
-              className="btn-primary w-full"
+              className="btn-primary w-full min-h-10"
             >
               <span>{submitting ? '验证中...' : '解锁进入'}</span>
               <ArrowRight className="w-4 h-4" />

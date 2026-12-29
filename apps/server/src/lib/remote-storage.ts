@@ -37,6 +37,94 @@ export interface S3Config {
 }
 
 const BACKUP_FILE_PATTERN = /^readbook-backup-.*\.(?:zip|rdbak)$/i;
+const MAX_DAV_LIST_BYTES = 10 * 1024 * 1024;
+const MAX_REMOTE_BACKUP_BYTES = 250 * 1024 * 1024;
+
+async function readWebStreamBounded(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  overflowMessage: string
+): Promise<Buffer> {
+  const reader = stream.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(overflowMessage);
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function readResponseBytesBounded(
+  res: Response,
+  maxBytes: number,
+  overflowMessage: string
+): Promise<Buffer> {
+  const contentLengthHeader = res.headers.get('content-length');
+  if (contentLengthHeader) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(overflowMessage);
+    }
+  }
+  if (!res.body) {
+    return Buffer.alloc(0);
+  }
+  return readWebStreamBounded(res.body, maxBytes, overflowMessage);
+}
+
+async function readS3BodyBounded(
+  body: unknown,
+  maxBytes: number,
+  overflowMessage: string
+): Promise<Buffer> {
+  if (body && typeof body === 'object' && Symbol.asyncIterator in body) {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const iter = body as AsyncIterable<Uint8Array | Buffer | string> & {
+      destroy?: () => void;
+    };
+    for await (const chunk of iter) {
+      const buf = Buffer.isBuffer(chunk)
+        ? chunk
+        : typeof chunk === 'string'
+          ? Buffer.from(chunk)
+          : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        iter.destroy?.();
+        throw new Error(overflowMessage);
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks, total);
+  }
+  if (
+    body &&
+    typeof body === 'object' &&
+    'transformToWebStream' in body &&
+    typeof (body as { transformToWebStream: () => ReadableStream<Uint8Array> }).transformToWebStream ===
+      'function'
+  ) {
+    const stream = (
+      body as { transformToWebStream: () => ReadableStream<Uint8Array> }
+    ).transformToWebStream();
+    return readWebStreamBounded(stream, maxBytes, overflowMessage);
+  }
+  throw new Error('无法流式读取 S3 备份对象内容');
+}
 
 const davXmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -161,7 +249,13 @@ export function createWebDavAdapter(
       throw new Error(`WebDAV 列举目录失败 (HTTP ${res.status})`);
     }
 
-    const xml = await res.text();
+    const xml = (
+      await readResponseBytesBounded(
+        res,
+        MAX_DAV_LIST_BYTES,
+        'WebDAV 目录响应体积超出安全上限 (10MB)'
+      )
+    ).toString('utf8');
     const parsed = davXmlParser.parse(xml) as Record<string, unknown>;
     const multistatus = parsed.multistatus as Record<string, unknown> | undefined;
     const responses = toArray(multistatus?.response) as Array<Record<string, unknown>>;
@@ -246,7 +340,11 @@ export function createWebDavAdapter(
       if (!res.ok) {
         throw new Error(`WebDAV 下载备份失败 (HTTP ${res.status})`);
       }
-      return Buffer.from(await res.arrayBuffer());
+      return readResponseBytesBounded(
+        res,
+        MAX_REMOTE_BACKUP_BYTES,
+        'WebDAV 备份文件体积超出安全上限 (250MB)'
+      );
     },
     async delete(filename: string): Promise<void> {
       const safeName = assertBackupFilename(filename);
@@ -354,11 +452,20 @@ export function createS3Adapter(cfg: S3Config, allowPrivateNetwork = true): Remo
           Key: `${keyPrefix}${safeName}`
         })
       );
+      if (typeof out.ContentLength === 'number' && out.ContentLength > MAX_REMOTE_BACKUP_BYTES) {
+        if (out.Body && typeof out.Body === 'object' && 'destroy' in out.Body) {
+          (out.Body as { destroy?: () => void }).destroy?.();
+        }
+        throw new Error('S3 备份文件体积超出安全上限 (250MB)');
+      }
       if (!out.Body) {
         throw new Error('S3 返回的备份对象为空');
       }
-      const bytes = await out.Body.transformToByteArray();
-      return Buffer.from(bytes);
+      return readS3BodyBounded(
+        out.Body,
+        MAX_REMOTE_BACKUP_BYTES,
+        'S3 备份文件体积超出安全上限 (250MB)'
+      );
     },
     async delete(filename: string): Promise<void> {
       const safeName = assertBackupFilename(filename);

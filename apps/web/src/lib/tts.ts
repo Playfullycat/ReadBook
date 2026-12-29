@@ -280,9 +280,9 @@ class TtsController {
   private settleCurrent: ((r: PlayResult) => void) | null = null;
   private noticeTimer: number | null = null;
   private blobCache = new Map<string, string>();
+  private cacheEpoch = 0;
   private inflight = new Map<string, { promise: Promise<string>; controller: AbortController }>();
 
-  // Queue (continuous reading)
   private queueItems: TtsQueueItem[] = [];
   private queueIndex = 0;
   private queueLabel = '';
@@ -300,22 +300,30 @@ class TtsController {
 
   getSnapshot = (): TtsPlaybackState => this.state;
 
+  private clearNoticeTimer(): void {
+    if (this.noticeTimer) {
+      window.clearTimeout(this.noticeTimer);
+      this.noticeTimer = null;
+    }
+  }
+
   private setState(patch: Partial<TtsPlaybackState>): void {
+    if ('notice' in patch || 'error' in patch) {
+      this.clearNoticeTimer();
+    }
     this.state = { ...this.state, ...patch };
     for (const l of this.listeners) l();
   }
 
   private flashMessage(patch: { notice?: string | null; error?: string | null }, ms = 5000): void {
     this.setState(patch);
-    if (this.noticeTimer) window.clearTimeout(this.noticeTimer);
-    this.noticeTimer = window.setTimeout(() => this.setState({ notice: null, error: null }), ms);
+    this.noticeTimer = window.setTimeout(() => {
+      this.noticeTimer = null;
+      this.setState({ notice: null, error: null });
+    }, ms);
   }
 
   dismissMessage(): void {
-    if (this.noticeTimer) {
-      window.clearTimeout(this.noticeTimer);
-      this.noticeTimer = null;
-    }
     this.setState({ notice: null, error: null });
   }
 
@@ -369,6 +377,7 @@ class TtsController {
   }
 
   clearClientCache(): void {
+    this.cacheEpoch += 1;
     this.abortAllInflight();
     for (const url of this.blobCache.values()) URL.revokeObjectURL(url);
     this.blobCache.clear();
@@ -409,6 +418,7 @@ class TtsController {
     let entry = this.inflight.get(key);
     if (!entry) {
       const controller = new AbortController();
+      const epoch = this.cacheEpoch;
       const promise = api
         .synthesizeTtsBlob(
           {
@@ -419,6 +429,9 @@ class TtsController {
           controller.signal
         )
         .then((res) => {
+          if (controller.signal.aborted || epoch !== this.cacheEpoch) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
           const url = URL.createObjectURL(res.blob);
           this.blobCache.set(key, url);
           if (this.blobCache.size > MAX_CLIENT_AUDIO_CACHE) {
@@ -714,9 +727,16 @@ class TtsController {
       return;
     }
     if (this.singlePaused && this.currentAudio) {
+      const audio = this.currentAudio;
       this.singlePaused = false;
-      void this.currentAudio.play().catch(() => this.flashMessage({ error: BLOCKED_MSG }));
       this.setState({ status: 'playing' });
+      void audio.play().catch(() => {
+        if (this.currentAudio === audio) {
+          this.singlePaused = true;
+          this.setState({ status: 'paused' });
+        }
+        this.flashMessage({ error: BLOCKED_MSG });
+      });
     }
   }
 

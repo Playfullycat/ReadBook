@@ -60,10 +60,10 @@ export function WordRootsPanel({
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedSibling, setSelectedSibling] = useState<WordRootSibling | null>(null);
-  const currentWordRef = useRef(word);
-  currentWordRef.current = word;
+  const requestIdRef = useRef(0);
 
   useEffect(() => {
+    requestIdRef.current += 1;
     setSelectedSibling(null);
     setAiRoots(null);
     setError(null);
@@ -88,21 +88,21 @@ export function WordRootsPanel({
 
   const handleAnalyzeWithAi = async () => {
     if (analyzing || !word.trim()) return;
-    const requestedWord = word;
+    const requestId = ++requestIdRef.current;
     setAnalyzing(true);
     setError(null);
     try {
       const result = await api.analyzeWordRoots({
-        word: requestedWord,
+        word,
         sentenceContext
       });
-      if (currentWordRef.current !== requestedWord) return;
+      if (requestIdRef.current !== requestId) return;
       setAiRoots(result);
     } catch (err) {
-      if (currentWordRef.current !== requestedWord) return;
+      if (requestIdRef.current !== requestId) return;
       setError(err instanceof Error ? err.message : 'AI 词根拆解失败');
     } finally {
-      if (currentWordRef.current === requestedWord) {
+      if (requestIdRef.current === requestId) {
         setAnalyzing(false);
       }
     }
@@ -144,7 +144,6 @@ export function WordRootsPanel({
 
   return (
     <div
-      lang="en"
       className={`rounded-xl border text-xs space-y-2 ${compact ? 'p-2.5' : 'p-3'}`}
       style={{
         backgroundColor: 'var(--bg-canvas)',
@@ -155,9 +154,9 @@ export function WordRootsPanel({
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
           <GitBranch className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
-          <span>Word Roots &amp; Etymology</span>
+          <span>词根与词源</span>
         </span>
-        <div className="flex items-center gap-1 flex-wrap">
+        <div className="flex items-center gap-1 flex-wrap" lang="en">
           {origins.map((origin) => (
             <span
               key={origin}
@@ -186,7 +185,7 @@ export function WordRootsPanel({
       </div>
 
       {activeRoots.morphemes.length > 0 && (
-        <div className="space-y-1">
+        <div className="space-y-1" lang="en">
           {activeRoots.morphemes.map((morpheme, idx) => (
             <div
               key={`${morpheme.part}-${idx}`}
@@ -217,6 +216,7 @@ export function WordRootsPanel({
 
       {activeRoots.etymology && (
         <p
+          lang="en"
           className={`text-[11.5px] leading-relaxed text-secondary m-0 ${
             activeRoots.morphemes.length > 0 ? 'pt-1.5 border-t' : ''
           }`}
@@ -233,7 +233,7 @@ export function WordRootsPanel({
       {siblings.length > 0 && (
         <div className="space-y-1.5 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-[10px] font-medium text-muted shrink-0">Related</span>
+            <span className="text-[10px] font-medium text-muted shrink-0">同源关联词</span>
             {siblings.map((sibling) => {
               const isSelected =
                 selectedSibling?.word.toLowerCase() === sibling.word.toLowerCase();
@@ -277,7 +277,7 @@ export function WordRootsPanel({
                 borderColor: 'var(--border-strong)'
               }}
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2" lang="en">
                 <div className="flex items-baseline gap-1.5 flex-wrap min-w-0">
                   <span className="font-reading-serif font-bold text-xs text-primary">
                     {selectedSibling.word}
@@ -290,17 +290,17 @@ export function WordRootsPanel({
                 </div>
                 <button
                   type="button"
-                  aria-label="Close related word definition"
+                  aria-label="关闭同源词释义"
                   onClick={(e) => {
                     e.stopPropagation();
                     setSelectedSibling(null);
                   }}
-                  className="p-0.5 rounded text-muted hover:text-primary cursor-pointer shrink-0"
+                  className="min-w-7 min-h-7 flex items-center justify-center rounded text-muted hover:text-primary cursor-pointer shrink-0"
                 >
-                  <X className="w-3 h-3" />
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
-              <div className="text-[11px] text-secondary leading-snug">
+              <div className="text-[11px] text-secondary leading-snug" lang="en">
                 {selectedSibling.meaning}
               </div>
             </div>

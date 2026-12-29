@@ -10,12 +10,22 @@ export const aiReasoningEffortSchema = z.enum([
   'xhigh'
 ]);
 
+const httpUrlSchema = (message: string) =>
+  z
+    .string()
+    .trim()
+    .max(1000)
+    .url(message)
+    .refine((value) => /^https?:\/\//i.test(value), {
+      message: 'URL 必须以 http:// 或 https:// 开头'
+    });
+
 export const aiSettingsUpdateSchema = z.object({
-  baseUrl: z.string().trim().url('请输入有效的 API Base URL (如 https://api.openai.com/v1)'),
-  apiKey: z.string().optional(),
+  baseUrl: httpUrlSchema('请输入有效的 API Base URL (如 https://api.openai.com/v1)'),
+  apiKey: z.string().max(1000).optional(),
   clearApiKey: z.boolean().optional(),
-  fastModel: z.string().trim().min(1, '请填写快速/经济模型名称'),
-  strongModel: z.string().trim().min(1, '请填写深度/创作模型名称'),
+  fastModel: z.string().trim().min(1, '请填写快速/经济模型名称').max(200),
+  strongModel: z.string().trim().min(1, '请填写深度/创作模型名称').max(200),
   fastReasoningEffort: aiReasoningEffortSchema.optional(),
   strongReasoningEffort: aiReasoningEffortSchema.optional(),
   timeoutMs: z.number().int().min(5000).max(300000).default(90000),
@@ -23,16 +33,16 @@ export const aiSettingsUpdateSchema = z.object({
 });
 
 export const aiTestRequestSchema = z.object({
-  baseUrl: z.string().trim().url().optional(),
-  apiKey: z.string().optional(),
-  model: z.string().trim().min(1).optional(),
+  baseUrl: httpUrlSchema('请输入有效的 API Base URL').optional(),
+  apiKey: z.string().max(1000).optional(),
+  model: z.string().trim().min(1).max(200).optional(),
   reasoningEffort: aiReasoningEffortSchema.optional(),
   target: z.enum(['fast', 'strong']).default('fast')
 });
 
 export const aiModelsFetchRequestSchema = z.object({
-  baseUrl: z.string().trim().url().optional(),
-  apiKey: z.string().optional()
+  baseUrl: httpUrlSchema('请输入有效的 API Base URL').optional(),
+  apiKey: z.string().max(1000).optional()
 });
 
 export const ttsProviderSchema = z.enum(['browser', 'fish_audio', 'openai_compatible', 'custom_http']);
@@ -126,32 +136,60 @@ export const ttsPrefetchChapterSchema = z.object({
   chapterIndex: z.number().int().min(0)
 });
 
-export const ttsTestRequestSchema = z.object({
-  text: z
-    .string()
-    .trim()
-    .min(1)
-    .max(500)
-    .default('The meeting group decided to move forward with the new proposal.'),
-  provider: ttsProviderSchema.optional(),
-  accent: ttsAccentSchema.optional(),
-  speed: z.number().min(0.5).max(2.0).optional(),
-  fishApiKey: z.string().optional(),
-  fishModel: z.string().trim().max(100).optional(),
-  fishVoiceId: z.string().trim().max(200).optional(),
-  fishLatency: ttsFishLatencySchema.optional(),
-  baseUrl: z.string().trim().max(1000).optional(),
-  apiKey: z.string().optional(),
-  reuseAiCredentials: z.boolean().optional(),
-  model: z.string().trim().max(200).optional(),
-  voice: z.string().trim().max(200).optional(),
-  responseFormat: ttsResponseFormatSchema.optional(),
-  instructions: z.string().trim().max(600).optional(),
-  customMethod: ttsCustomMethodSchema.optional(),
-  customApiKeyHeader: z.string().trim().max(100).optional(),
-  customHeaders: z.string().max(2000).optional(),
-  customBodyTemplate: z.string().max(4000).optional()
-});
+export const ttsTestRequestSchema = z
+  .object({
+    text: z
+      .string()
+      .trim()
+      .min(1)
+      .max(500)
+      .default('The meeting group decided to move forward with the new proposal.'),
+    provider: ttsProviderSchema.optional(),
+    accent: ttsAccentSchema.optional(),
+    speed: z.number().min(0.5).max(2.0).optional(),
+    fishApiKey: z.string().max(1000).optional(),
+    fishModel: z.string().trim().max(100).optional(),
+    fishVoiceId: z.string().trim().max(200).optional(),
+    fishLatency: ttsFishLatencySchema.optional(),
+    baseUrl: z.string().trim().max(1000).optional(),
+    apiKey: z.string().max(1000).optional(),
+    reuseAiCredentials: z.boolean().optional(),
+    model: z.string().trim().max(200).optional(),
+    voice: z.string().trim().max(200).optional(),
+    responseFormat: ttsResponseFormatSchema.optional(),
+    instructions: z.string().trim().max(600).optional(),
+    customMethod: ttsCustomMethodSchema.optional(),
+    customApiKeyHeader: z.string().trim().max(100).optional(),
+    customHeaders: z.string().max(2000).optional(),
+    customBodyTemplate: z.string().max(4000).optional()
+  })
+  .superRefine((data, ctx) => {
+    if (data.baseUrl && !/^https?:\/\//i.test(data.baseUrl)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['baseUrl'],
+        message: 'TTS 接口地址必须以 http:// 或 https:// 开头'
+      });
+    }
+    if (data.customHeaders && data.customHeaders.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(data.customHeaders);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['customHeaders'],
+            message: '自定义请求头必须是 JSON 对象，例如 {"X-Foo": "bar"}'
+          });
+        }
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['customHeaders'],
+          message: '自定义请求头 JSON 格式有误'
+        });
+      }
+    }
+  });
 
 export const fishVoiceListRequestSchema = z.object({
   apiKey: z.string().optional(),
@@ -199,7 +237,11 @@ export const importTextSchema = z.object({
   title: z.string().trim().min(1, '请输入书名或文章标题').max(200),
   author: z.string().trim().max(120).optional().default(''),
   description: z.string().trim().max(1000).optional().default(''),
-  content: z.string().trim().min(10, '正文内容太短，请至少输入 10 个字符'),
+  content: z
+    .string()
+    .trim()
+    .min(10, '正文内容太短，请至少输入 10 个字符')
+    .max(5_000_000, '正文内容过大，请控制在 500 万字符以内'),
   sourceType: z.enum(['paste', 'txt', 'md']).default('paste'),
   preprocessMode: preprocessModeSchema.default('none'),
   preprocessScope: preprocessScopeSchema.default('all'),
@@ -207,11 +249,11 @@ export const importTextSchema = z.object({
 });
 
 export const startPreprocessSchema = z.object({
-  bookId: z.string().min(1),
+  bookId: z.string().min(1).max(128),
   mode: activePreprocessModeSchema.default('light'),
   scope: preprocessScopeSchema.default('all'),
   firstN: z.number().int().min(1).max(100).optional().default(3),
-  chapterIndices: z.array(z.number().int().min(0)).optional()
+  chapterIndices: z.array(z.number().int().min(0)).max(2000).optional()
 });
 
 export const analyzeSentenceSchema = z.object({
@@ -234,7 +276,7 @@ export const wordRootLookupSchema = z.object({
 });
 
 export const saveUserChunksSchema = z.object({
-  splitIndices: z.array(z.number().int().min(0))
+  splitIndices: z.array(z.number().int().min(0)).max(500)
 });
 
 export const switchChunkSourceSchema = z.object({
@@ -243,7 +285,7 @@ export const switchChunkSourceSchema = z.object({
 });
 
 export const critiqueChunksSchema = z.object({
-  splitIndices: z.array(z.number().int().min(0)).optional()
+  splitIndices: z.array(z.number().int().min(0)).max(500).optional()
 });
 
 export const createVocabItemSchema = z.object({
@@ -293,39 +335,44 @@ export const completeTrainingSessionSchema = z.object({
 });
 
 export const evaluateSlashPracticeSchema = z.object({
-  tokens: z.array(z.string()).min(2),
-  userSplits: z.array(z.number().int().min(0)),
-  aiChunks: z.array(
-    z.object({
-      start: z.number().int().min(0),
-      end: z.number().int().min(0),
-      role: z.string().optional(),
-      gloss: z.string().optional()
-    })
-  ),
+  tokens: z.array(z.string().max(128)).min(2).max(500),
+  userSplits: z.array(z.number().int().min(0)).max(500),
+  aiChunks: z
+    .array(
+      z.object({
+        start: z.number().int().min(0),
+        end: z.number().int().min(0),
+        role: z.string().max(120).optional(),
+        gloss: z.string().max(500).optional()
+      })
+    )
+    .max(500),
   phrases: z
     .array(
       z.object({
         start: z.number().int().min(0),
         end: z.number().int().min(0),
-        text: z.string(),
-        lemma: z.string(),
-        type: z.string(),
-        meaning: z.string(),
-        note: z.string().optional()
+        text: z.string().max(300),
+        lemma: z.string().max(300),
+        type: z.string().max(120),
+        meaning: z.string().max(1000),
+        note: z.string().max(1000).optional()
       })
     )
+    .max(500)
     .optional()
     .default([])
 });
 
 export const vocabAssessmentSubmitSchema = z.object({
-  answers: z.array(
-    z.object({
-      id: z.string().min(1),
-      known: z.enum(['known', 'fuzzy', 'unknown'])
-    })
-  ),
+  answers: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(128),
+        known: z.enum(['known', 'fuzzy', 'unknown'])
+      })
+    )
+    .max(500),
   applyToProfile: z.boolean().optional().default(true)
 });
 
@@ -365,32 +412,49 @@ export const continueNovelSchema = z.object({
   autoPrefetchTts: z.boolean().optional()
 });
 
-export const backupConfigUpdateSchema = z.object({
-  provider: z.enum(['none', 'webdav', 's3']),
-  scheduleEnabled: z.boolean().default(false),
-  cronExpression: z.string().trim().min(5).max(60).default('0 3 * * *'),
-  retentionCount: z.number().int().min(1).max(100).default(7),
-  encryptBackups: z.boolean().default(false),
-  encryptionPassword: z.string().optional(),
-  clearEncryptionPassword: z.boolean().optional(),
-  webdav: z.object({
-    url: z.string().trim().default(''),
-    username: z.string().trim().default(''),
-    password: z.string().optional(),
-    clearPassword: z.boolean().optional(),
-    remotePath: z.string().trim().default('/ReadBookBackups')
-  }),
-  s3: z.object({
-    endpoint: z.string().trim().default(''),
-    region: z.string().trim().default('auto'),
-    bucket: z.string().trim().default(''),
-    prefix: z.string().trim().default('readbook-backups/'),
-    accessKeyId: z.string().trim().default(''),
-    secretAccessKey: z.string().optional(),
-    clearSecretAccessKey: z.boolean().optional(),
-    forcePathStyle: z.boolean().default(true)
+export const backupConfigUpdateSchema = z
+  .object({
+    provider: z.enum(['none', 'webdav', 's3']),
+    scheduleEnabled: z.boolean().default(false),
+    cronExpression: z.string().trim().min(5).max(60).default('0 3 * * *'),
+    retentionCount: z.number().int().min(1).max(100).default(7),
+    encryptBackups: z.boolean().default(false),
+    encryptionPassword: z.string().max(1000).optional(),
+    clearEncryptionPassword: z.boolean().optional(),
+    webdav: z.object({
+      url: z.string().trim().max(1000).default(''),
+      username: z.string().trim().max(300).default(''),
+      password: z.string().max(1000).optional(),
+      clearPassword: z.boolean().optional(),
+      remotePath: z.string().trim().max(500).default('/ReadBookBackups')
+    }),
+    s3: z.object({
+      endpoint: z.string().trim().max(1000).default(''),
+      region: z.string().trim().max(120).default('auto'),
+      bucket: z.string().trim().max(255).default(''),
+      prefix: z.string().trim().max(500).default('readbook-backups/'),
+      accessKeyId: z.string().trim().max(300).default(''),
+      secretAccessKey: z.string().max(1000).optional(),
+      clearSecretAccessKey: z.boolean().optional(),
+      forcePathStyle: z.boolean().default(true)
+    })
   })
-});
+  .superRefine((data, ctx) => {
+    if (data.webdav.url && !/^https?:\/\//i.test(data.webdav.url)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['webdav', 'url'],
+        message: 'WebDAV URL 必须以 http:// 或 https:// 开头'
+      });
+    }
+    if (data.s3.endpoint && !/^https?:\/\//i.test(data.s3.endpoint)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['s3', 'endpoint'],
+        message: 'S3 Endpoint 必须以 http:// 或 https:// 开头'
+      });
+    }
+  });
 
 export const remoteRestoreSchema = z.object({
   filename: z.string().trim().min(1, '请选择要恢复的远程备份文件'),
@@ -416,10 +480,10 @@ export const chapterWebPromptSchema = z.object({
 });
 
 export const chapterWebImportSchema = z.object({
-  bookId: z.string().min(1, '缺少书籍 ID'),
+  bookId: z.string().min(1, '缺少书籍 ID').max(128),
   chapterIndex: z.number().int().min(0),
   mode: activePreprocessModeSchema.default('standard'),
-  sentenceIds: z.array(z.string().min(1)).optional(),
+  sentenceIds: z.array(z.string().min(1).max(128)).max(500).optional(),
   force: z.boolean().optional().default(false),
   rawResponse: z.string().trim().min(2, '请粘贴网页 AI 返回的 JSON 结果').max(500000)
 });

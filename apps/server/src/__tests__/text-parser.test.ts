@@ -77,4 +77,30 @@ It made \`sense\` right away.
     expect(chapters[1].title).toBe('Part Two');
     expect(chapters[1].paragraphs[0]).toBe('It made sense right away.');
   });
+
+  it('ignores markdown heading markers inside fenced code blocks', () => {
+    const md = [
+      '# Real Chapter',
+      '',
+      'Intro paragraph.',
+      '',
+      '```bash',
+      '# shell comment should not split',
+      'echo hi',
+      '```',
+      '',
+      '~~~python',
+      '## python comment should not split',
+      'print("ok")',
+      '~~~',
+      '',
+      '# Second Chapter',
+      '',
+      'Closing paragraph.'
+    ].join('\n');
+
+    const chapters = parsePlainTextToChapters(md, { isMarkdown: true });
+    expect(chapters).toHaveLength(2);
+    expect(chapters.map((c) => c.title)).toEqual(['Real Chapter', 'Second Chapter']);
+  });
 });

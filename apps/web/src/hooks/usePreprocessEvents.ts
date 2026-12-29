@@ -23,6 +23,8 @@ export function usePreprocessEvents(enabled = true) {
           });
           if (receivedInitialSnapshotRef.current) {
             queryClient.invalidateQueries({ queryKey: ['books'] });
+            queryClient.invalidateQueries({ queryKey: ['book'] });
+            queryClient.invalidateQueries({ queryKey: ['chapter'] });
           }
           receivedInitialSnapshotRef.current = true;
           return;

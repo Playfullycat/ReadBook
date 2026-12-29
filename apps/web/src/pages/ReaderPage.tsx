@@ -8,6 +8,8 @@ import {
   TTS_VOICE_CATALOG,
   needsSpaceBetweenTokens,
   type ActivePreprocessMode,
+  type AppSettingsPublic,
+  type ChapterContent,
   type ReaderSettings,
   type ReaderTheme,
   type SentenceChunk,
@@ -40,7 +42,8 @@ import {
   Pause,
   SkipBack,
   SkipForward,
-  Download
+  Download,
+  MoreHorizontal
 } from 'lucide-react';
 import { api } from '../lib/api';
 import {
@@ -51,6 +54,7 @@ import {
   useTtsPlayer
 } from '../lib/tts';
 import { usePreprocessEvents } from '../hooks/usePreprocessEvents';
+import { useOverlayLayer } from '../hooks/useOverlayLayer';
 import { useThemeStore } from '../store/theme';
 import { PhrasePopover, type ActiveLookupTarget } from '../components/PhrasePopover';
 import { SentenceDrawer } from '../components/SentenceDrawer';
@@ -59,6 +63,7 @@ import { ChunkWorkoutModal } from '../components/ChunkWorkoutModal';
 import { WebAiBridgeModal, type WebAiBridgeTarget } from '../components/WebAiBridgeModal';
 
 type ReadingVisualMode = 'plain' | 'chunks' | 'gloss';
+type HeaderMenuKey = 'audio' | 'pp' | 'typo' | 'more';
 
 const READER_SPEED_OPTIONS = [0.75, 0.9, 0.95, 1, 1.1, 1.25, 1.5] as const;
 
@@ -110,9 +115,7 @@ export function ReaderPage() {
   usePreprocessEvents(true);
 
   const [tocOpen, setTocOpen] = useState(false);
-  const [typoOpen, setTypoOpen] = useState(false);
-  const [ppMenuOpen, setPpMenuOpen] = useState(false);
-  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
+  const [openHeaderMenu, setOpenHeaderMenu] = useState<HeaderMenuKey | null>(null);
   const [ppError, setPpError] = useState<string | null>(null);
   const [lastPpMode, setLastPpMode] = useState<ActivePreprocessMode>('standard');
   const [webAiTarget, setWebAiTarget] = useState<WebAiBridgeTarget | null>(null);
@@ -143,10 +146,14 @@ export function ReaderPage() {
 
   const paragraphRefs = useRef<Map<number, HTMLElement>>(new Map());
   const restoredForChapterRef = useRef<string | null>(null);
-  const lastSavedRef = useRef<{ key: string; para: number } | null>(null);
+  const lastSavedRef = useRef<string | null>(null);
+  const activeChapterKeyRef = useRef(`${bookId}:${chapterIndex}`);
+  activeChapterKeyRef.current = `${bookId}:${chapterIndex}`;
   const saveTimerRef = useRef<number | null>(null);
   const readerSaveTimerRef = useRef<number | null>(null);
   const ttsSaveTimerRef = useRef<number | null>(null);
+  const touchSelTimerRef = useRef<number | null>(null);
+  const headerMenuRefs = useRef<Partial<Record<HeaderMenuKey, HTMLDivElement | null>>>({});
   const autoPrefetchedRef = useRef<Set<string>>(new Set());
 
   const settingsQuery = useQuery({
@@ -169,7 +176,6 @@ export function ReaderPage() {
   const jobsQuery = useQuery({
     queryKey: ['preprocess-jobs'],
     queryFn: () => api.listPreprocessJobs(),
-    // Automatic polling fallback in case a reverse proxy buffers or drops SSE
     refetchInterval: (query) => {
       const list = query.state.data?.jobs ?? [];
       return list.some((j) => j.status === 'running' || j.status === 'queued') ? 3000 : false;
@@ -202,6 +208,8 @@ export function ReaderPage() {
       queryClient.invalidateQueries({ queryKey: ['tts-chapter-status', bookId, chapterIndex] });
     }
   });
+  const resetTtsPrefetchRef = useRef(startTtsPrefetchMutation.reset);
+  resetTtsPrefetchRef.current = startTtsPrefetchMutation.reset;
 
   const cancelTtsPrefetchMutation = useMutation({
     mutationFn: (jobId: string) => api.cancelTtsPrefetchJob(jobId),
@@ -242,7 +250,7 @@ export function ReaderPage() {
     },
     onSuccess: () => {
       setPpError(null);
-      setPpMenuOpen(false);
+      setOpenHeaderMenu(null);
       queryClient.invalidateQueries({ queryKey: ['preprocess-jobs'] });
     },
     onError: (err) => {
@@ -251,13 +259,15 @@ export function ReaderPage() {
   });
 
   const loadWarmupMutation = useMutation({
-    mutationFn: (duration: 2 | 3 | 5) =>
-      api.getPreReadingWorkout(bookId, chapterIndex, duration),
-    onSuccess: (res) => {
+    mutationFn: (vars: { duration: 2 | 3 | 5; bookId: string; chapterIndex: number }) =>
+      api.getPreReadingWorkout(vars.bookId, vars.chapterIndex, vars.duration),
+    onSuccess: (res, vars) => {
+      if (`${vars.bookId}:${vars.chapterIndex}` !== activeChapterKeyRef.current) return;
       setWarmupError(null);
       setWarmupPlan(res.plan);
     },
-    onError: (err) => {
+    onError: (err, vars) => {
+      if (`${vars.bookId}:${vars.chapterIndex}` !== activeChapterKeyRef.current) return;
       setWarmupError(err instanceof Error ? err.message : '加载阅读前热身失败');
     }
   });
@@ -271,21 +281,28 @@ export function ReaderPage() {
   });
 
   const continueNovelMutation = useMutation({
-    mutationFn: () =>
-      api.continueStudioNovel(bookId, {
-        directionHint: nextDirectionHint.trim(),
+    mutationFn: (vars: {
+      bookId: string;
+      chapterIndex: number;
+      directionHint: string;
+      autoPrefetchTts: boolean;
+    }) =>
+      api.continueStudioNovel(vars.bookId, {
+        directionHint: vars.directionHint,
         annotateChunks: true,
-        autoPrefetchTts: continueAutoTts
+        autoPrefetchTts: vars.autoPrefetchTts
       }),
-    onSuccess: (res) => {
-      setContinueError(null);
-      setNextDirectionHint('');
-      queryClient.invalidateQueries({ queryKey: ['book', bookId] });
+    onSuccess: (res, vars) => {
+      queryClient.invalidateQueries({ queryKey: ['book', vars.bookId] });
       queryClient.invalidateQueries({ queryKey: ['books'] });
       queryClient.invalidateQueries({ queryKey: ['studio-creations'] });
-      navigate(`/read/${bookId}/${res.newChapterIndex}`);
+      if (`${vars.bookId}:${vars.chapterIndex}` !== activeChapterKeyRef.current) return;
+      setContinueError(null);
+      setNextDirectionHint('');
+      navigate(`/read/${vars.bookId}/${res.newChapterIndex}`);
     },
-    onError: (err) => {
+    onError: (err, vars) => {
+      if (`${vars.bookId}:${vars.chapterIndex}` !== activeChapterKeyRef.current) return;
       setContinueError(err instanceof Error ? err.message : '续写下一章失败');
     }
   });
@@ -373,9 +390,12 @@ export function ReaderPage() {
       bookId,
       chapterIndex,
       savedTts.provider,
+      savedTts.fishModel,
       savedTts.fishVoiceId,
+      savedTts.fishLatency,
       savedTts.voice,
-      savedTts.accent
+      savedTts.accent,
+      savedTts.responseFormat
     ].join(':');
     if (autoPrefetchedRef.current.has(key)) return;
     autoPrefetchedRef.current.add(key);
@@ -385,25 +405,33 @@ export function ReaderPage() {
     chapterIndex,
     savedTts.autoPrefetchChapter,
     savedTts.provider,
+    savedTts.fishModel,
     savedTts.fishVoiceId,
+    savedTts.fishLatency,
     savedTts.voice,
     savedTts.accent,
+    savedTts.responseFormat,
     ttsStatusQuery.data,
     startTtsPrefetchMutation.isPending,
     startTtsPrefetchMutation.mutate
   ]);
 
+  useOverlayLayer(Boolean(customSelHint && !lookupTarget), () => setCustomSelHint(null));
+  useOverlayLayer(openHeaderMenu !== null, () => setOpenHeaderMenu(null));
+  useOverlayLayer(tocOpen, () => setTocOpen(false), { lockScroll: true });
+
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      setTypoOpen(false);
-      setPpMenuOpen(false);
-      setAudioMenuOpen(false);
-      setCustomSelHint(null);
+    if (!openHeaderMenu) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const activeEl = headerMenuRefs.current[openHeaderMenu];
+      if (activeEl && e.target instanceof Node && activeEl.contains(e.target)) {
+        return;
+      }
+      setOpenHeaderMenu(null);
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, [openHeaderMenu]);
 
   const setVisualMode = (mode: ReadingVisualMode) => {
     if (mode === 'plain') {
@@ -422,11 +450,8 @@ export function ReaderPage() {
     (paraIdx: number) => {
       if (!bookId) return;
       const chapterKey = `${bookId}:${chapterIndex}`;
-      if (
-        lastSavedRef.current &&
-        lastSavedRef.current.key === chapterKey &&
-        lastSavedRef.current.para === paraIdx
-      ) {
+      const progressKey = `${chapterKey}:${paraIdx}`;
+      if (lastSavedRef.current === progressKey) {
         return;
       }
 
@@ -441,7 +466,7 @@ export function ReaderPage() {
         pendingProgressRef.current = null;
         try {
           await api.saveReadingProgress(bookId, chapterIndex, paraIdx);
-          lastSavedRef.current = { key: chapterKey, para: paraIdx };
+          lastSavedRef.current = progressKey;
           setSaveState('saved');
           queryClient.invalidateQueries({ queryKey: ['books'] });
         } catch {
@@ -461,8 +486,14 @@ export function ReaderPage() {
     setWarmupBannerDismissed(false);
     setWarmupError(null);
     setPpError(null);
-    setAudioMenuOpen(false);
     setRestoredNotice(null);
+    setChunkEditMode(false);
+    setWebAiTarget(null);
+    setNextDirectionHint('');
+    setContinueError(null);
+    setOpenHeaderMenu(null);
+    setTocOpen(false);
+    resetTtsPrefetchRef.current();
     tts.stop();
 
     return () => {
@@ -473,12 +504,24 @@ export function ReaderPage() {
       const pending = pendingProgressRef.current;
       if (pending) {
         pendingProgressRef.current = null;
+        lastSavedRef.current = `${pending.bookId}:${pending.chapterIndex}:${pending.paraIdx}`;
+        queryClient.setQueryData<ChapterContent | undefined>(
+          ['chapter', pending.bookId, pending.chapterIndex],
+          (old) =>
+            old
+              ? { ...old, chapter: { ...old.chapter, progressParagraph: pending.paraIdx } }
+              : old
+        );
         void api
           .saveReadingProgress(pending.bookId, pending.chapterIndex, pending.paraIdx)
+          .then(() => {
+            queryClient.invalidateQueries({ queryKey: ['books'] });
+            queryClient.invalidateQueries({ queryKey: ['book', pending.bookId] });
+          })
           .catch(() => undefined);
       }
     };
-  }, [bookId, chapterIndex, tts.stop]);
+  }, [bookId, chapterIndex, tts.stop, queryClient]);
 
   useEffect(() => {
     const data = chapterQuery.data;
@@ -505,9 +548,8 @@ export function ReaderPage() {
       });
     } else {
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-      persistProgress(0);
     }
-  }, [bookId, chapterIndex, chapterQuery.data, persistProgress]);
+  }, [bookId, chapterIndex, chapterQuery.data]);
 
   useEffect(() => {
     const data = chapterQuery.data;
@@ -540,21 +582,37 @@ export function ReaderPage() {
 
   useEffect(() => {
     return () => {
+      activeChapterKeyRef.current = '';
       if (readerSaveTimerRef.current) {
         window.clearTimeout(readerSaveTimerRef.current);
         readerSaveTimerRef.current = null;
-        void api.updateReaderSettings(readerRef.current).catch(() => undefined);
+        void api
+          .updateReaderSettings(readerRef.current)
+          .then((saved) => {
+            queryClient.setQueryData<AppSettingsPublic | undefined>(['settings'], (old) =>
+              old ? { ...old, reader: saved } : old
+            );
+            queryClient.invalidateQueries({ queryKey: ['settings'] });
+          })
+          .catch(() => undefined);
       }
       if (ttsSaveTimerRef.current) {
         window.clearTimeout(ttsSaveTimerRef.current);
         ttsSaveTimerRef.current = null;
         void api
           .updateTtsSettings(ttsSettingsToUpdatePayload(ttsDraftRef.current))
+          .then((updated) => {
+            queryClient.setQueryData(['settings'], updated);
+          })
           .catch(() => undefined);
+      }
+      if (touchSelTimerRef.current) {
+        window.clearTimeout(touchSelTimerRef.current);
+        touchSelTimerRef.current = null;
       }
       tts.stop();
     };
-  }, [tts.stop]);
+  }, [tts.stop, queryClient]);
 
   const refreshChapter = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ['chapter', bookId, chapterIndex] });
@@ -564,7 +622,7 @@ export function ReaderPage() {
 
   const openChapterWebAi = useCallback(
     (initialMode: ActivePreprocessMode = 'standard') => {
-      setPpMenuOpen(false);
+      setOpenHeaderMenu(null);
       setPpError(null);
       setWebAiTarget({
         type: 'chapter_preprocess',
@@ -608,7 +666,6 @@ export function ReaderPage() {
     );
   }, [jobsQuery.data, bookId, chapterIndex]);
 
-  // Keep chapter chunk highlights refreshed during/after polling even if SSE is blocked by a proxy
   const prevJobProgressRef = useRef<string | null>(null);
   useEffect(() => {
     const sig = activeBookJob ? `${activeBookJob.id}:${activeBookJob.processedUnits}` : null;
@@ -732,15 +789,23 @@ export function ReaderPage() {
     });
   }, [chunkEditMode, sentenceById]);
 
+  const handleArticleTouchEnd = useCallback(() => {
+    if (touchSelTimerRef.current) {
+      window.clearTimeout(touchSelTimerRef.current);
+    }
+    touchSelTimerRef.current = window.setTimeout(() => {
+      touchSelTimerRef.current = null;
+      handleArticleMouseUp();
+    }, 30);
+  }, [handleArticleMouseUp]);
+
   const handleTokenClick = (
     e: React.MouseEvent<HTMLSpanElement>,
     sentence: SentenceRecord,
     tokenIdx: number
   ) => {
     e.stopPropagation();
-    setTypoOpen(false);
-    setPpMenuOpen(false);
-    setAudioMenuOpen(false);
+    setOpenHeaderMenu(null);
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed && sel.toString().trim().length > 1) {
       return;
@@ -894,60 +959,330 @@ export function ReaderPage() {
     return nodes;
   };
 
+  const ttsStatus = ttsStatusQuery.data;
+  const prefetchJob = ttsStatus?.activeJob ?? null;
+  const isPrefetchRunning = prefetchJob?.status === 'running';
+  const isAudioReady = Boolean(
+    ttsStatus?.supported &&
+      ttsStatus.totalSentences > 0 &&
+      ttsStatus.missingSentences === 0
+  );
+  const progressPct =
+    prefetchJob && prefetchJob.totalSentences > 0
+      ? Math.min(
+          100,
+          Math.round((prefetchJob.completedSentences / prefetchJob.totalSentences) * 100)
+        )
+      : 0;
+  const prefetchError =
+    (prefetchJob?.status === 'failed' && prefetchJob.errorMessage) ||
+    (startTtsPrefetchMutation.isError
+      ? startTtsPrefetchMutation.error instanceof Error
+        ? startTtsPrefetchMutation.error.message
+        : '启动章节音频预合成失败'
+      : null);
+  const hasBackgroundActivity = isPrefetchRunning || Boolean(activeBookJob);
+  const hasBottomFloatingBar =
+    isReadingAloud ||
+    tts.state.status !== 'idle' ||
+    Boolean(tts.state.notice) ||
+    Boolean(tts.state.error);
+
+  const audioPanelContent = (
+    <div className="space-y-3">
+      <div
+        className="rounded-xl p-2.5 border flex items-center justify-between gap-2 text-[11px]"
+        style={{
+          backgroundColor: 'var(--bg-canvas)',
+          borderColor: 'var(--border-subtle)'
+        }}
+      >
+        <span className="text-secondary truncate">
+          {describeTtsProvider(ttsDraft)} · {describeTtsVoice(ttsDraft)}
+        </span>
+        {ttsStatus?.supported && (
+          <span
+            className="inline-flex items-center gap-1 font-semibold shrink-0"
+            style={{ color: 'var(--accent-primary)' }}
+          >
+            {isAudioReady ? (
+              <>
+                <CheckCircle2 className="w-3 h-3" />
+                <span>已就绪</span>
+              </>
+            ) : (
+              <span>
+                音频 {ttsStatus.cachedSentences}/{ttsStatus.totalSentences}
+              </span>
+            )}
+          </span>
+        )}
+      </div>
+
+      {ttsStatusQuery.isLoading ? (
+        <div className="flex items-center gap-2 text-xs text-secondary py-1">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          <span>正在检查本章音频缓存...</span>
+        </div>
+      ) : isPrefetchRunning && prefetchJob ? (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-primary">
+              合成中 {prefetchJob.completedSentences}/{prefetchJob.totalSentences}
+            </span>
+            <span className="text-[11px] text-muted">{progressPct}%</span>
+          </div>
+          <div
+            className="h-1.5 rounded-full overflow-hidden"
+            style={{ backgroundColor: 'var(--bg-subtle)' }}
+          >
+            <div
+              className="h-full rounded-full transition-all duration-300"
+              style={{
+                width: `${progressPct}%`,
+                backgroundColor: 'var(--accent-primary)'
+              }}
+            />
+          </div>
+          {prefetchJob.failedSentences > 0 && (
+            <div className="text-[11px] text-[color:var(--tone-warn)]">
+              已有 {prefetchJob.failedSentences} 句合成失败
+            </div>
+          )}
+          <button
+            type="button"
+            disabled={cancelTtsPrefetchMutation.isPending}
+            onClick={() => cancelTtsPrefetchMutation.mutate(prefetchJob.id)}
+            className="btn-secondary w-full py-1.5 text-xs"
+          >
+            {cancelTtsPrefetchMutation.isPending ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <X className="w-3.5 h-3.5" />
+            )}
+            <span>取消</span>
+          </button>
+        </div>
+      ) : ttsStatus && !ttsStatus.supported ? (
+        <div className="space-y-2">
+          <button type="button" disabled className="btn-secondary w-full py-1.5 text-xs">
+            <Download className="w-3.5 h-3.5" />
+            <span>预合成整章音频</span>
+          </button>
+          <p className="text-[11px] text-muted leading-relaxed m-0">
+            {ttsStatus.reason || '当前朗读引擎不支持后台预合成。'}
+          </p>
+          <Link
+            to="/settings"
+            onClick={() => setOpenHeaderMenu(null)}
+            className="inline-block text-[11px] font-medium no-underline hover:underline"
+            style={{ color: 'var(--accent-primary)' }}
+          >
+            前往系统设置切换在线 TTS →
+          </Link>
+        </div>
+      ) : isAudioReady ? (
+        <div
+          className="rounded-xl p-2.5 text-xs flex items-center gap-2"
+          style={{
+            backgroundColor: 'var(--accent-soft)',
+            color: 'var(--accent-primary)'
+          }}
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>
+            本章 {ttsStatus?.totalSentences ?? 0} 句音频已全部缓存，点击「朗读」即刻秒播。
+          </span>
+        </div>
+      ) : ttsStatus && ttsStatus.missingSentences > 0 ? (
+        <div className="space-y-2">
+          <p className="text-[11px] text-muted leading-relaxed m-0">
+            按 1.0x 语速一次性后台预合成整章，播放时本地实时变速不重复计费。
+          </p>
+          <button
+            type="button"
+            disabled={startTtsPrefetchMutation.isPending}
+            onClick={() => startTtsPrefetchMutation.mutate()}
+            className="btn-primary w-full py-1.5 text-xs"
+          >
+            {startTtsPrefetchMutation.isPending ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            <span>预合成整章音频（待合成 {ttsStatus.missingSentences} 句）</span>
+          </button>
+        </div>
+      ) : null}
+
+      {prefetchError && (
+        <div className="text-[11px] text-red-600 bg-red-500/10 border border-red-500/20 rounded-xl p-2.5 flex items-start gap-1.5">
+          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <span className="leading-snug break-words">{prefetchError}</span>
+        </div>
+      )}
+    </div>
+  );
+
+  const preprocessPanelContent = (
+    <div className="space-y-2.5">
+      {activeBookJob ? (
+        <div
+          className="rounded-xl p-3 border space-y-2 text-xs"
+          style={{
+            backgroundColor: 'var(--accent-soft)',
+            borderColor: 'var(--accent-primary)',
+            color: 'var(--accent-primary)'
+          }}
+        >
+          <div className="flex items-center justify-between font-semibold">
+            <span className="inline-flex items-center gap-1.5">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>正在预处理本章...</span>
+            </span>
+            <span>{activeBookJob.progressPct}%</span>
+          </div>
+          <div
+            className="h-1.5 rounded-full overflow-hidden"
+            style={{ backgroundColor: 'var(--bg-surface)' }}
+          >
+            <div
+              className="h-full rounded-full transition-all duration-300"
+              style={{
+                width: `${activeBookJob.progressPct}%`,
+                backgroundColor: 'var(--accent-primary)'
+              }}
+            />
+          </div>
+        </div>
+      ) : (
+        <>
+          <p className="text-[11px] text-muted m-0 leading-relaxed">
+            预处理完成后，点击任意单词将自动命中整体词组并秒开释义。
+          </p>
+          {ppError && (
+            <div className="rounded-xl p-2.5 border border-red-500/30 bg-red-500/10 space-y-2 text-xs">
+              <div className="text-red-600 flex items-start gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="leading-snug break-words">{ppError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => openChapterWebAi(lastPpMode)}
+                className="btn-secondary w-full py-1.5 px-2.5 text-[11px]"
+              >
+                <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                <span>改用网页 AI 免 Key 协作</span>
+              </button>
+            </div>
+          )}
+          {(
+            [
+              { id: 'light', label: '轻量级（最快）', desc: '意群分隔 + 词组识别 + 顺译' },
+              { id: 'standard', label: '标准级（推荐）', desc: '含全句自然中文翻译' },
+              { id: 'deep', label: '深度精读级', desc: '附加语法主干与长难句拆解' }
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              disabled={startChapterPreprocessMutation.isPending}
+              onClick={() => startChapterPreprocessMutation.mutate(opt.id)}
+              className="w-full text-left rounded-xl p-2.5 border hover:border-teal-700/50 cursor-pointer transition-colors"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-subtle)'
+              }}
+            >
+              <div className="text-xs font-semibold">{opt.label}</div>
+              <div className="text-[11px] text-muted">{opt.desc}</div>
+            </button>
+          ))}
+
+          <div className="pt-2.5 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+            <button
+              type="button"
+              onClick={() => openChapterWebAi('standard')}
+              className="w-full text-left rounded-xl p-2.5 border cursor-pointer transition-colors"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                borderColor: 'var(--accent-primary)'
+              }}
+            >
+              <div
+                className="text-xs font-bold flex items-center gap-1.5"
+                style={{ color: 'var(--accent-primary)' }}
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>网页 AI 协作（免 Key 复制回填）</span>
+              </div>
+              <div className="text-[11px] text-secondary mt-0.5 leading-snug">
+                复制提示词去 Gemini / ChatGPT，粘贴结果即刻生效
+              </div>
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+
   return (
     <div
       className="min-h-screen flex flex-col"
       onClick={() => {
         setLookupTarget(null);
         setCustomSelHint(null);
-        setTypoOpen(false);
-        setPpMenuOpen(false);
-        setAudioMenuOpen(false);
+        setOpenHeaderMenu(null);
       }}
     >
       <header
-        className="sticky top-0 z-30 border-b backdrop-blur-md"
+        className="sticky top-0 z-40 border-b backdrop-blur-md"
         style={{
           backgroundColor: 'color-mix(in srgb, var(--bg-surface) 92%, transparent)',
           borderColor: 'var(--border-subtle)'
         }}
-        onClick={(e) => e.stopPropagation()}
       >
-        <div className="max-w-5xl mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1 min-w-0">
+        <div className="max-w-5xl mx-auto px-2.5 sm:px-4 h-14 flex items-center justify-between gap-1.5">
+          <div className="shrink-0 flex items-center gap-1 min-w-0 lg:shrink">
             <Link
               to="/"
-              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-secondary hover:text-primary hover:bg-black/5 no-underline shrink-0 transition-colors"
+              aria-label="返回书架"
+              onClick={() => setOpenHeaderMenu(null)}
+              className="min-w-9 min-h-9 inline-flex items-center justify-center gap-1 px-2 rounded-lg text-xs font-medium text-secondary hover:text-primary hover:bg-black/5 no-underline shrink-0 transition-colors"
             >
               <ArrowLeft className="w-4 h-4" />
-              <span className="hidden sm:inline">书架</span>
+              <span className="hidden md:inline">书架</span>
             </Link>
 
             <button
               type="button"
-              onClick={() => setTocOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-secondary hover:text-primary hover:bg-black/5 cursor-pointer shrink-0 transition-colors"
+              aria-label="章节目录"
+              onClick={() => {
+                setOpenHeaderMenu(null);
+                setTocOpen(true);
+              }}
+              className="min-w-9 min-h-9 inline-flex items-center justify-center gap-1 px-2 rounded-lg text-xs font-medium text-secondary hover:text-primary hover:bg-black/5 cursor-pointer shrink-0 transition-colors"
             >
               <List className="w-4 h-4" />
-              <span className="hidden sm:inline">目录</span>
+              <span className="hidden md:inline">目录</span>
             </button>
 
             <div
-              className="h-4 w-px mx-1 hidden md:block"
+              className="h-4 w-px mx-1 hidden lg:block shrink-0"
               style={{ backgroundColor: 'var(--border-subtle)' }}
             />
 
-            <div className="min-w-0 hidden md:block">
-              <div className="text-xs font-semibold truncate max-w-[200px]">{book.title}</div>
-              <div className="text-[11px] text-muted truncate max-w-[200px]">
+            <div className="hidden lg:block min-w-0 max-w-[16rem]">
+              <div className="text-xs font-semibold truncate">{book.title}</div>
+              <div className="text-[11px] text-muted truncate">
                 {chapter.title} · {chapterIndex + 1}/{book.totalChapters}
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="shrink-0">
             <div
-              className="inline-flex p-0.5 rounded-lg border text-[11px] font-medium"
+              className="inline-flex p-0.5 rounded-lg border text-xs font-medium"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
                 borderColor: 'var(--border-subtle)'
@@ -963,8 +1298,11 @@ export function ReaderPage() {
                 <button
                   key={m.id}
                   type="button"
-                  onClick={() => setVisualMode(m.id)}
-                  className="px-2 sm:px-2.5 py-1 rounded-md cursor-pointer transition-colors"
+                  onClick={() => {
+                    setOpenHeaderMenu(null);
+                    setVisualMode(m.id);
+                  }}
+                  className="px-2 sm:px-3 py-1 rounded-md text-xs whitespace-nowrap min-h-8 cursor-pointer transition-colors"
                   style={
                     visualMode === m.id
                       ? {
@@ -979,31 +1317,18 @@ export function ReaderPage() {
                 </button>
               ))}
             </div>
+          </div>
 
+          <div className="shrink-0 flex items-center gap-1">
             <button
               type="button"
-              disabled={loadWarmupMutation.isPending}
-              onClick={() => loadWarmupMutation.mutate(warmupDuration)}
-              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
-              style={{
-                borderColor: 'var(--border-subtle)',
-                backgroundColor: 'var(--bg-surface)',
-                color: 'var(--text-primary)'
+              aria-label={isReadingAloud ? '停止朗读' : '朗读本章'}
+              onClick={() => {
+                setOpenHeaderMenu(null);
+                if (isReadingAloud) tts.stop();
+                else startReadAloud();
               }}
-              title="启动本章 3 分钟阅读前意群热身训练"
-            >
-              {loadWarmupMutation.isPending ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Flame className="w-3.5 h-3.5" style={{ color: 'var(--phrase-border)' }} />
-              )}
-              <span className="hidden lg:inline">读前热身</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => (isReadingAloud ? tts.stop() : startReadAloud())}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+              className="min-w-9 min-h-9 inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
               style={{
                 borderColor: isReadingAloud ? 'var(--accent-primary)' : 'var(--border-subtle)',
                 backgroundColor: isReadingAloud ? 'var(--accent-primary)' : 'var(--bg-surface)',
@@ -1016,435 +1341,265 @@ export function ReaderPage() {
               ) : (
                 <Headphones className="w-3.5 h-3.5" />
               )}
-              <span className="hidden sm:inline">{isReadingAloud ? '停止朗读' : '朗读'}</span>
+              <span className="hidden sm:inline">{isReadingAloud ? '停止' : '朗读'}</span>
             </button>
 
-            <div className="relative">
-              {(() => {
-                const ttsStatus = ttsStatusQuery.data;
-                const prefetchJob = ttsStatus?.activeJob ?? null;
-                const isPrefetchRunning = prefetchJob?.status === 'running';
-                const isAudioReady = Boolean(
-                  ttsStatus?.supported &&
-                    ttsStatus.totalSentences > 0 &&
-                    ttsStatus.missingSentences === 0
-                );
-                const progressPct =
-                  prefetchJob && prefetchJob.totalSentences > 0
-                    ? Math.min(
-                        100,
-                        Math.round((prefetchJob.completedSentences / prefetchJob.totalSentences) * 100)
-                      )
-                    : 0;
-                const prefetchError =
-                  (prefetchJob?.status === 'failed' && prefetchJob.errorMessage) ||
-                  (startTtsPrefetchMutation.isError
-                    ? startTtsPrefetchMutation.error instanceof Error
-                      ? startTtsPrefetchMutation.error.message
-                      : '启动章节音频预合成失败'
-                    : null);
-
-                return (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAudioMenuOpen((v) => !v);
-                        setPpMenuOpen(false);
-                        setTypoOpen(false);
-                      }}
-                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
-                      style={
-                        isPrefetchRunning || isAudioReady || audioMenuOpen
-                          ? {
-                              borderColor: 'var(--accent-primary)',
-                              backgroundColor: 'var(--accent-soft)',
-                              color: 'var(--accent-primary)'
-                            }
-                          : {
-                              borderColor: 'var(--border-subtle)',
-                              backgroundColor: 'var(--bg-surface)',
-                              color: ttsStatus && !ttsStatus.supported ? 'var(--text-muted)' : 'var(--text-primary)'
-                            }
-                      }
-                      title={
-                        isPrefetchRunning
-                          ? `正在预合成整章音频 (${prefetchJob.completedSentences}/${prefetchJob.totalSentences})`
-                          : isAudioReady
-                            ? '本章音频已全部就绪'
-                            : ttsStatus?.supported
-                              ? `本章音频已缓存 ${ttsStatus.cachedSentences}/${ttsStatus.totalSentences}`
-                              : ttsStatus?.reason || '章节音频预合成'
-                      }
-                    >
-                      {isPrefetchRunning ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>
-                            {prefetchJob.completedSentences}/{prefetchJob.totalSentences}
-                          </span>
-                        </>
-                      ) : isAudioReady ? (
-                        <>
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span className="hidden lg:inline">已就绪</span>
-                        </>
-                      ) : (
-                        <>
-                          <Download className="w-3.5 h-3.5" />
-                          {ttsStatus?.supported && (
-                            <span className="hidden lg:inline">
-                              音频 {ttsStatus.cachedSentences}/{ttsStatus.totalSentences}
-                            </span>
-                          )}
-                        </>
-                      )}
-                    </button>
-
-                    {audioMenuOpen && (
-                      <div
-                        className="surface-card rounded-2xl p-4 w-72 shadow-xl absolute right-0 top-11 z-40 space-y-3"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold">本章音频预合成</span>
-                          <button
-                            type="button"
-                            onClick={() => setAudioMenuOpen(false)}
-                            className="p-1 text-muted hover:text-primary cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-
-                        <div
-                          className="rounded-xl p-2.5 border flex items-center justify-between gap-2 text-[11px]"
-                          style={{
-                            backgroundColor: 'var(--bg-canvas)',
-                            borderColor: 'var(--border-subtle)'
-                          }}
-                        >
-                          <span className="text-secondary truncate">
-                            {describeTtsProvider(ttsDraft)} · {describeTtsVoice(ttsDraft)}
-                          </span>
-                          {ttsStatus?.supported && (
-                            <span
-                              className="inline-flex items-center gap-1 font-semibold shrink-0"
-                              style={{ color: 'var(--accent-primary)' }}
-                            >
-                              {isAudioReady ? (
-                                <>
-                                  <CheckCircle2 className="w-3 h-3" />
-                                  <span>已就绪</span>
-                                </>
-                              ) : (
-                                <span>
-                                  音频 {ttsStatus.cachedSentences}/{ttsStatus.totalSentences}
-                                </span>
-                              )}
-                            </span>
-                          )}
-                        </div>
-
-                        {ttsStatusQuery.isLoading ? (
-                          <div className="flex items-center gap-2 text-xs text-secondary py-1">
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            <span>正在检查本章音频缓存...</span>
-                          </div>
-                        ) : isPrefetchRunning && prefetchJob ? (
-                          <div className="space-y-2">
-                            <div className="flex items-center justify-between text-xs">
-                              <span className="font-medium text-primary">
-                                合成中 {prefetchJob.completedSentences}/{prefetchJob.totalSentences}
-                              </span>
-                              <span className="text-[11px] text-muted">{progressPct}%</span>
-                            </div>
-                            <div
-                              className="h-1.5 rounded-full overflow-hidden"
-                              style={{ backgroundColor: 'var(--bg-subtle)' }}
-                            >
-                              <div
-                                className="h-full rounded-full transition-all duration-300"
-                                style={{
-                                  width: `${progressPct}%`,
-                                  backgroundColor: 'var(--accent-primary)'
-                                }}
-                              />
-                            </div>
-                            {prefetchJob.failedSentences > 0 && (
-                              <div className="text-[11px] text-[color:var(--tone-warn)]">
-                                已有 {prefetchJob.failedSentences} 句合成失败
-                              </div>
-                            )}
-                            <button
-                              type="button"
-                              disabled={cancelTtsPrefetchMutation.isPending}
-                              onClick={() => cancelTtsPrefetchMutation.mutate(prefetchJob.id)}
-                              className="btn-secondary w-full py-1.5 text-xs"
-                            >
-                              {cancelTtsPrefetchMutation.isPending ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <X className="w-3.5 h-3.5" />
-                              )}
-                              <span>取消</span>
-                            </button>
-                          </div>
-                        ) : ttsStatus && !ttsStatus.supported ? (
-                          <div className="space-y-2">
-                            <button
-                              type="button"
-                              disabled
-                              className="btn-secondary w-full py-1.5 text-xs"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>预合成整章音频</span>
-                            </button>
-                            <p className="text-[11px] text-muted leading-relaxed m-0">
-                              {ttsStatus.reason || '当前朗读引擎不支持后台预合成。'}
-                            </p>
-                            <Link
-                              to="/settings"
-                              onClick={() => setAudioMenuOpen(false)}
-                              className="inline-block text-[11px] font-medium no-underline hover:underline"
-                              style={{ color: 'var(--accent-primary)' }}
-                            >
-                              前往系统设置切换在线 TTS →
-                            </Link>
-                          </div>
-                        ) : isAudioReady ? (
-                          <div
-                            className="rounded-xl p-2.5 text-xs flex items-center gap-2"
-                            style={{
-                              backgroundColor: 'var(--accent-soft)',
-                              color: 'var(--accent-primary)'
-                            }}
-                          >
-                            <CheckCircle2 className="w-4 h-4 shrink-0" />
-                            <span>
-                              本章 {ttsStatus?.totalSentences ?? 0} 句音频已全部缓存，点击「朗读」即刻秒播。
-                            </span>
-                          </div>
-                        ) : ttsStatus && ttsStatus.missingSentences > 0 ? (
-                          <div className="space-y-2">
-                            <p className="text-[11px] text-muted leading-relaxed m-0">
-                              按 1.0x 语速一次性后台预合成整章，播放时本地实时变速不重复计费。
-                            </p>
-                            <button
-                              type="button"
-                              disabled={startTtsPrefetchMutation.isPending}
-                              onClick={() => startTtsPrefetchMutation.mutate()}
-                              className="btn-primary w-full py-1.5 text-xs"
-                            >
-                              {startTtsPrefetchMutation.isPending ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <Download className="w-3.5 h-3.5" />
-                              )}
-                              <span>预合成整章音频（待合成 {ttsStatus.missingSentences} 句）</span>
-                            </button>
-                          </div>
-                        ) : null}
-
-                        {prefetchError && (
-                          <div className="text-[11px] text-red-600 bg-red-500/10 border border-red-500/20 rounded-xl p-2.5 flex items-start gap-1.5">
-                            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <span className="leading-snug break-words">{prefetchError}</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </>
-                );
-              })()}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                setChunkEditMode((v) => {
-                  const next = !v;
-                  if (!next) setEditingSentenceId(null);
-                  setLookupTarget(null);
-                  setCustomSelHint(null);
-                  return next;
-                });
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
-              style={{
-                borderColor: chunkEditMode ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                backgroundColor: chunkEditMode ? 'var(--accent-primary)' : 'var(--bg-surface)',
-                color: chunkEditMode ? 'var(--accent-contrast)' : 'var(--text-primary)'
-              }}
-              title="开启手动划分意群模式：点击任意句子即可自由添加/取消分隔符"
-            >
-              <Scissors className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{chunkEditMode ? '退出划分' : '划分意群'}</span>
-            </button>
-
-            <div className="relative">
-              {activeBookJob ? (
-                <div
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border"
-                  style={{
-                    backgroundColor: 'var(--accent-soft)',
-                    borderColor: 'var(--accent-primary)',
-                    color: 'var(--accent-primary)'
-                  }}
-                >
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>{activeBookJob.progressPct}%</span>
-                </div>
-              ) : (
+            <div className="hidden sm:flex items-center gap-1">
+              <div
+                ref={(el) => {
+                  headerMenuRefs.current.audio = el;
+                }}
+                className="relative"
+              >
                 <button
                   type="button"
-                  onClick={() => {
-                    setPpMenuOpen((v) => !v);
-                    setTypoOpen(false);
-                    setAudioMenuOpen(false);
+                  aria-label="整章语音预合成"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpenHeaderMenu((cur) => (cur === 'audio' ? null : 'audio'));
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
-                  style={{
-                    borderColor:
-                      chapter.analysisStatus === 'done'
-                        ? 'var(--accent-primary)'
-                        : 'var(--border-subtle)',
-                    backgroundColor:
-                      chapter.analysisStatus === 'done' ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                    color:
-                      chapter.analysisStatus === 'done'
-                        ? 'var(--accent-primary)'
-                        : 'var(--text-primary)'
-                  }}
-                  title="AI 批量预处理本章意群与词组"
+                  className="min-w-9 min-h-9 inline-flex items-center justify-center gap-1 px-2 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+                  style={
+                    isPrefetchRunning || isAudioReady || openHeaderMenu === 'audio'
+                      ? {
+                          borderColor: 'var(--accent-primary)',
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent-primary)'
+                        }
+                      : {
+                          borderColor: 'var(--border-subtle)',
+                          backgroundColor: 'var(--bg-surface)',
+                          color:
+                            ttsStatus && !ttsStatus.supported
+                              ? 'var(--text-muted)'
+                              : 'var(--text-primary)'
+                        }
+                  }
+                  title={
+                    isPrefetchRunning
+                      ? `正在预合成整章音频 (${prefetchJob.completedSentences}/${prefetchJob.totalSentences})`
+                      : isAudioReady
+                        ? '本章音频已全部就绪'
+                        : ttsStatus?.supported
+                          ? `本章音频已缓存 ${ttsStatus.cachedSentences}/${ttsStatus.totalSentences}`
+                          : ttsStatus?.reason || '章节音频预合成'
+                  }
                 >
-                  {chapter.analysisStatus === 'done' ? (
-                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  {isPrefetchRunning ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>
+                        {prefetchJob.completedSentences}/{prefetchJob.totalSentences}
+                      </span>
+                    </>
+                  ) : isAudioReady ? (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span className="hidden xl:inline">已就绪</span>
+                    </>
                   ) : (
-                    <Zap className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                    <>
+                      <Download className="w-3.5 h-3.5" />
+                      {ttsStatus?.supported && (
+                        <span className="hidden xl:inline">
+                          音频 {ttsStatus.cachedSentences}/{ttsStatus.totalSentences}
+                        </span>
+                      )}
+                    </>
                   )}
-                  <span className="hidden lg:inline">
-                    {chapter.analysisStatus === 'done' ? '已预处理' : '预处理本章'}
-                  </span>
                 </button>
-              )}
 
-              {ppMenuOpen && (
-                <div
-                  className="surface-card rounded-2xl p-4 w-72 shadow-xl absolute right-0 top-11 z-40 space-y-2.5"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold">批量预处理本章</span>
-                    <button
-                      type="button"
-                      onClick={() => setPpMenuOpen(false)}
-                      className="p-1 text-muted hover:text-primary cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-muted m-0 leading-relaxed">
-                    预处理完成后，点击任意单词将 0ms 自动命中整体词组并秒开释义。
-                  </p>
-                  {ppError && (
-                    <div className="rounded-xl p-2.5 border border-red-500/30 bg-red-500/10 space-y-2 text-xs">
-                      <div className="text-red-600 flex items-start gap-1.5">
-                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        <span className="leading-snug break-words">{ppError}</span>
-                      </div>
+                {openHeaderMenu === 'audio' && (
+                  <div
+                    className="surface-card rounded-2xl p-4 shadow-xl fixed left-3 right-3 top-14 sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 max-h-[calc(100dvh-4.5rem)] overflow-y-auto z-50 space-y-3"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold">本章音频预合成</span>
                       <button
                         type="button"
-                        onClick={() => openChapterWebAi(lastPpMode)}
-                        className="btn-secondary w-full py-1.5 px-2.5 text-[11px]"
+                        aria-label="关闭音频预合成菜单"
+                        onClick={() => setOpenHeaderMenu(null)}
+                        className="min-w-7 min-h-7 flex items-center justify-center rounded-lg text-muted hover:text-primary cursor-pointer"
                       >
-                        <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                        <span>改用网页 AI 免 Key 协作</span>
+                        <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                  )}
-                  {(
-                    [
-                      { id: 'light', label: '轻量级（最快）', desc: '意群分隔 + 词组识别 + 顺译' },
-                      { id: 'standard', label: '标准级（推荐）', desc: '含全句自然中文翻译' },
-                      { id: 'deep', label: '深度精读级', desc: '附加语法主干与长难句拆解' }
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      disabled={startChapterPreprocessMutation.isPending}
-                      onClick={() => startChapterPreprocessMutation.mutate(opt.id)}
-                      className="w-full text-left rounded-xl p-2.5 border hover:border-teal-700/50 cursor-pointer transition-colors"
-                      style={{
-                        backgroundColor: 'var(--bg-canvas)',
-                        borderColor: 'var(--border-subtle)'
-                      }}
-                    >
-                      <div className="text-xs font-semibold">{opt.label}</div>
-                      <div className="text-[11px] text-muted">{opt.desc}</div>
-                    </button>
-                  ))}
-
-                  <div
-                    className="pt-2.5 border-t"
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => openChapterWebAi('standard')}
-                      className="w-full text-left rounded-xl p-2.5 border cursor-pointer transition-colors"
-                      style={{
-                        backgroundColor: 'var(--accent-soft)',
-                        borderColor: 'var(--accent-primary)'
-                      }}
-                    >
-                      <div
-                        className="text-xs font-bold flex items-center gap-1.5"
-                        style={{ color: 'var(--accent-primary)' }}
-                      >
-                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                        <span>网页 AI 协作（免 Key 复制回填）</span>
-                      </div>
-                      <div className="text-[11px] text-secondary mt-0.5 leading-snug">
-                        复制提示词去 Gemini / ChatGPT，粘贴结果即刻生效
-                      </div>
-                    </button>
+                    {audioPanelContent}
                   </div>
-                </div>
-              )}
-            </div>
+                )}
+              </div>
 
-            <div className="relative">
               <button
                 type="button"
+                aria-label={chunkEditMode ? '退出划分意群' : '划分意群'}
                 onClick={() => {
-                  setTypoOpen((v) => !v);
-                  setPpMenuOpen(false);
-                  setAudioMenuOpen(false);
+                  setOpenHeaderMenu(null);
+                  setChunkEditMode((v) => {
+                    const next = !v;
+                    if (!next) setEditingSentenceId(null);
+                    setLookupTarget(null);
+                    setCustomSelHint(null);
+                    return next;
+                  });
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+                className="min-w-9 min-h-9 inline-flex items-center justify-center gap-1 px-2.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
                 style={{
-                  borderColor: typoOpen ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                  backgroundColor: typoOpen ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                  color: typoOpen ? 'var(--accent-primary)' : 'var(--text-primary)'
+                  borderColor: chunkEditMode ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                  backgroundColor: chunkEditMode ? 'var(--accent-primary)' : 'var(--bg-surface)',
+                  color: chunkEditMode ? 'var(--accent-contrast)' : 'var(--text-primary)'
+                }}
+                title="开启手动划分意群模式：点击任意句子即可自由添加/取消分隔符"
+              >
+                <Scissors className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">{chunkEditMode ? '退出划分' : '划分意群'}</span>
+              </button>
+
+              <div
+                ref={(el) => {
+                  headerMenuRefs.current.pp = el;
+                }}
+                className="relative"
+              >
+                {activeBookJob ? (
+                  <button
+                    type="button"
+                    aria-label={`AI 预处理进行中 ${activeBookJob.progressPct}%`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setOpenHeaderMenu((cur) => (cur === 'pp' ? null : 'pp'));
+                    }}
+                    className="min-w-9 min-h-9 inline-flex items-center justify-center gap-1.5 px-2.5 rounded-lg text-xs font-medium border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-primary)',
+                      color: 'var(--accent-primary)'
+                    }}
+                  >
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>{activeBookJob.progressPct}%</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label="AI 预处理"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setOpenHeaderMenu((cur) => (cur === 'pp' ? null : 'pp'));
+                    }}
+                    className="min-w-9 min-h-9 inline-flex items-center justify-center gap-1 px-2.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+                    style={{
+                      borderColor:
+                        chapter.analysisStatus === 'done' || openHeaderMenu === 'pp'
+                          ? 'var(--accent-primary)'
+                          : 'var(--border-subtle)',
+                      backgroundColor:
+                        chapter.analysisStatus === 'done' || openHeaderMenu === 'pp'
+                          ? 'var(--accent-soft)'
+                          : 'var(--bg-surface)',
+                      color:
+                        chapter.analysisStatus === 'done' || openHeaderMenu === 'pp'
+                          ? 'var(--accent-primary)'
+                          : 'var(--text-primary)'
+                    }}
+                    title="AI 批量预处理本章意群与词组"
+                  >
+                    {chapter.analysisStatus === 'done' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <Zap className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                    )}
+                    <span className="hidden lg:inline">
+                      {chapter.analysisStatus === 'done' ? '已预处理' : 'AI 预处理'}
+                    </span>
+                  </button>
+                )}
+
+                {openHeaderMenu === 'pp' && (
+                  <div
+                    className="surface-card rounded-2xl p-4 shadow-xl fixed left-3 right-3 top-14 sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 max-h-[calc(100dvh-4.5rem)] overflow-y-auto z-50 space-y-2.5"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold">批量预处理本章</span>
+                      <button
+                        type="button"
+                        aria-label="关闭预处理菜单"
+                        onClick={() => setOpenHeaderMenu(null)}
+                        className="min-w-7 min-h-7 flex items-center justify-center rounded-lg text-muted hover:text-primary cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {preprocessPanelContent}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                aria-label="读前热身"
+                disabled={loadWarmupMutation.isPending}
+                onClick={() => {
+                  setOpenHeaderMenu(null);
+                  loadWarmupMutation.mutate({ duration: warmupDuration, bookId, chapterIndex });
+                }}
+                className="min-w-9 min-h-9 inline-flex items-center justify-center gap-1 px-2.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-surface)',
+                  color: 'var(--text-primary)'
+                }}
+                title="启动本章阅读前意群热身训练"
+              >
+                {loadWarmupMutation.isPending ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Flame className="w-3.5 h-3.5" style={{ color: 'var(--phrase-border)' }} />
+                )}
+                <span className="hidden lg:inline">读前热身</span>
+              </button>
+            </div>
+
+            <div
+              ref={(el) => {
+                headerMenuRefs.current.typo = el;
+              }}
+              className="relative"
+            >
+              <button
+                type="button"
+                aria-label="阅读排版设置"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpenHeaderMenu((cur) => (cur === 'typo' ? null : 'typo'));
+                }}
+                className="min-w-9 min-h-9 inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors"
+                style={{
+                  borderColor:
+                    openHeaderMenu === 'typo' ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                  backgroundColor:
+                    openHeaderMenu === 'typo' ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                  color:
+                    openHeaderMenu === 'typo' ? 'var(--accent-primary)' : 'var(--text-primary)'
                 }}
               >
                 <Type className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">排版</span>
+                <span className="hidden md:inline">排版</span>
               </button>
 
-              {typoOpen && (
+              {openHeaderMenu === 'typo' && (
                 <div
-                  className="surface-card rounded-2xl p-4 w-72 shadow-xl absolute right-0 top-11 z-40 space-y-4"
+                  className="surface-card rounded-2xl p-4 shadow-xl fixed left-3 right-3 top-14 sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 max-h-[calc(100dvh-4.5rem)] overflow-y-auto z-50 space-y-4"
                   onClick={(e) => e.stopPropagation()}
                 >
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold">阅读排版与意群样式</span>
                     <button
                       type="button"
-                      onClick={() => setTypoOpen(false)}
-                      className="p-1 rounded text-muted hover:text-primary cursor-pointer"
+                      aria-label="关闭排版设置"
+                      onClick={() => setOpenHeaderMenu(null)}
+                      className="min-w-7 min-h-7 flex items-center justify-center rounded-lg text-muted hover:text-primary cursor-pointer"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
@@ -1651,7 +1806,7 @@ export function ReaderPage() {
                       <button
                         type="button"
                         onClick={() => {
-                          setTypoOpen(false);
+                          setOpenHeaderMenu(null);
                           if (isReadingAloud) tts.stop();
                           else startReadAloud();
                         }}
@@ -1662,13 +1817,138 @@ export function ReaderPage() {
                       </button>
                       <Link
                         to="/settings"
-                        onClick={() => setTypoOpen(false)}
+                        onClick={() => setOpenHeaderMenu(null)}
                         className="text-[11px] font-medium no-underline hover:underline"
                         style={{ color: 'var(--accent-primary)' }}
                       >
                         换引擎 / 音色 →
                       </Link>
                     </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div
+              ref={(el) => {
+                headerMenuRefs.current.more = el;
+              }}
+              className="relative sm:hidden"
+            >
+              <button
+                type="button"
+                aria-label="更多阅读工具"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpenHeaderMenu((cur) => (cur === 'more' ? null : 'more'));
+                }}
+                className="relative min-w-9 min-h-9 inline-flex items-center justify-center rounded-lg border cursor-pointer transition-colors"
+                style={{
+                  borderColor:
+                    openHeaderMenu === 'more' || hasBackgroundActivity
+                      ? 'var(--accent-primary)'
+                      : 'var(--border-subtle)',
+                  backgroundColor:
+                    openHeaderMenu === 'more' || hasBackgroundActivity
+                      ? 'var(--accent-soft)'
+                      : 'var(--bg-surface)',
+                  color:
+                    openHeaderMenu === 'more' || hasBackgroundActivity
+                      ? 'var(--accent-primary)'
+                      : 'var(--text-primary)'
+                }}
+              >
+                {hasBackgroundActivity ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <MoreHorizontal className="w-4 h-4" />
+                )}
+                {hasBackgroundActivity && (
+                  <span
+                    className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
+                    style={{ backgroundColor: 'var(--accent-primary)' }}
+                  />
+                )}
+              </button>
+
+              {openHeaderMenu === 'more' && (
+                <div
+                  className="surface-card rounded-2xl p-4 shadow-xl fixed left-3 right-3 top-14 max-h-[calc(100dvh-4.5rem)] overflow-y-auto z-50 space-y-4"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold">更多阅读工具</span>
+                    <button
+                      type="button"
+                      aria-label="关闭更多阅读工具"
+                      onClick={() => setOpenHeaderMenu(null)}
+                      className="min-w-8 min-h-8 flex items-center justify-center rounded-lg text-muted hover:text-primary cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenHeaderMenu(null);
+                        setChunkEditMode((v) => {
+                          const next = !v;
+                          if (!next) setEditingSentenceId(null);
+                          setLookupTarget(null);
+                          setCustomSelHint(null);
+                          return next;
+                        });
+                      }}
+                      className="min-h-10 rounded-xl px-3 py-2 border text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      style={{
+                        borderColor: chunkEditMode ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                        backgroundColor: chunkEditMode ? 'var(--accent-primary)' : 'var(--bg-canvas)',
+                        color: chunkEditMode ? 'var(--accent-contrast)' : 'var(--text-primary)'
+                      }}
+                    >
+                      <Scissors className="w-3.5 h-3.5" />
+                      <span>{chunkEditMode ? '退出划分' : '划分意群'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={loadWarmupMutation.isPending}
+                      onClick={() => {
+                        setOpenHeaderMenu(null);
+                        loadWarmupMutation.mutate({ duration: warmupDuration, bookId, chapterIndex });
+                      }}
+                      className="min-h-10 rounded-xl px-3 py-2 border text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        backgroundColor: 'var(--bg-canvas)',
+                        color: 'var(--text-primary)'
+                      }}
+                    >
+                      {loadWarmupMutation.isPending ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Flame className="w-3.5 h-3.5" style={{ color: 'var(--phrase-border)' }} />
+                      )}
+                      <span>读前热身</span>
+                    </button>
+                  </div>
+
+                  <div className="pt-3 border-t space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
+                    <div className="text-xs font-bold flex items-center gap-1.5">
+                      <Download className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                      <span>整章语音预合成</span>
+                    </div>
+                    {audioPanelContent}
+                  </div>
+
+                  <div className="pt-3 border-t space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
+                    <div className="text-xs font-bold flex items-center gap-1.5">
+                      <Zap className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                      <span>AI 预处理</span>
+                    </div>
+                    {preprocessPanelContent}
                   </div>
                 </div>
               )}
@@ -1706,7 +1986,7 @@ export function ReaderPage() {
       )}
 
       {restoredNotice && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none">
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
           <div
             className="px-4 py-2 rounded-full text-xs font-medium shadow-md border flex items-center gap-2"
             style={{
@@ -1722,7 +2002,9 @@ export function ReaderPage() {
       )}
 
       <main
-        className="flex-1 w-full mx-auto px-5 sm:px-8 py-10 sm:py-14"
+        className={`flex-1 w-full mx-auto px-5 sm:px-8 pt-10 sm:pt-14 ${
+          hasBottomFloatingBar ? 'pb-36' : 'pb-24'
+        }`}
         style={{ maxWidth: `${reader.maxWidth}px` }}
       >
         <div
@@ -1836,7 +2118,9 @@ export function ReaderPage() {
                   <button
                     type="button"
                     disabled={loadWarmupMutation.isPending}
-                    onClick={() => loadWarmupMutation.mutate(warmupDuration)}
+                    onClick={() =>
+                      loadWarmupMutation.mutate({ duration: warmupDuration, bookId, chapterIndex })
+                    }
                     className="btn-primary py-1.5 px-3.5 text-xs"
                   >
                     {loadWarmupMutation.isPending ? (
@@ -1859,6 +2143,8 @@ export function ReaderPage() {
         <article
           key={`${bookId}:${chapterIndex}`}
           onMouseUp={handleArticleMouseUp}
+          onPointerUp={handleArticleMouseUp}
+          onTouchEnd={handleArticleTouchEnd}
           className={`${fontClass} space-y-7`}
           style={{
             fontSize: `${reader.fontSize}px`,
@@ -1993,13 +2279,21 @@ export function ReaderPage() {
                           return (
                             <button
                               type="button"
+                              aria-label={
+                                isReadingAloud
+                                  ? '从本句继续朗读'
+                                  : isActive
+                                    ? '停止朗读本句'
+                                    : '朗读本句'
+                              }
                               onClick={(e) => {
                                 e.stopPropagation();
+                                setOpenHeaderMenu(null);
                                 if (isReadingAloud) startReadAloud(sent.id);
                                 else speakText(sent.text, sentSpeakId);
                               }}
                               title={isReadingAloud ? '从这句继续朗读' : isActive ? '停止朗读本句' : '朗读本句'}
-                              className={`inline-flex items-center justify-center px-1 py-0.5 rounded cursor-pointer transition-opacity text-[11px] ${
+                              className={`min-w-7 min-h-7 inline-flex items-center justify-center rounded cursor-pointer transition-opacity text-[11px] ${
                                 isActive
                                   ? 'opacity-100'
                                   : 'text-muted opacity-50 group-hover/sent:opacity-100 hover:text-primary hover:bg-black/5'
@@ -2025,13 +2319,15 @@ export function ReaderPage() {
                         })()}
                         <button
                           type="button"
+                          aria-label="查看整句意群与语法解析"
                           onClick={(e) => {
                             e.stopPropagation();
+                            setOpenHeaderMenu(null);
                             setLookupTarget(null);
                             setDrawerSentenceId(sent.id);
                           }}
                           title="查看整句翻译、意群顺译与语法主干"
-                          className="inline-flex items-center justify-center px-1 py-0.5 rounded text-muted opacity-50 group-hover/sent:opacity-100 hover:text-primary hover:bg-black/5 cursor-pointer transition-opacity text-[11px]"
+                          className="min-w-7 min-h-7 inline-flex items-center justify-center rounded text-muted opacity-50 group-hover/sent:opacity-100 hover:text-primary hover:bg-black/5 cursor-pointer transition-opacity text-[11px]"
                         >
                           <BookOpenText className="w-3.5 h-3.5" />
                         </button>
@@ -2132,7 +2428,14 @@ export function ReaderPage() {
                   <button
                     type="button"
                     disabled={continueNovelMutation.isPending}
-                    onClick={() => continueNovelMutation.mutate()}
+                    onClick={() =>
+                      continueNovelMutation.mutate({
+                        bookId,
+                        chapterIndex,
+                        directionHint: nextDirectionHint.trim(),
+                        autoPrefetchTts: continueAutoTts
+                      })
+                    }
                     className="btn-primary py-2 px-5 text-xs shrink-0"
                   >
                     {continueNovelMutation.isPending ? (
@@ -2237,35 +2540,48 @@ export function ReaderPage() {
         </nav>
       </main>
 
-      {customSelHint && !lookupTarget && (
-        <div
-          className="fixed z-50"
-          style={{
-            left: `${Math.max(16, customSelHint.rect.left + customSelHint.rect.width / 2 - 72)}px`,
-            top: `${Math.max(12, customSelHint.rect.top - 42)}px`
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              window.getSelection()?.removeAllRanges();
-              setLookupTarget({
-                sentence: customSelHint.sentence,
-                tokenIndex: customSelHint.spanStart,
-                spanStart: customSelHint.spanStart,
-                spanEnd: customSelHint.spanEnd,
-                anchorRect: customSelHint.rect
-              });
-              setCustomSelHint(null);
+      {customSelHint && !lookupTarget && (() => {
+        const vw = typeof document !== 'undefined' ? document.documentElement.clientWidth : 1200;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+        const centerX = Math.max(
+          84,
+          Math.min(vw - 84, customSelHint.rect.left + customSelHint.rect.width / 2)
+        );
+        const top =
+          customSelHint.rect.top - 44 < 64
+            ? Math.min(vh - 52, customSelHint.rect.bottom + 10)
+            : customSelHint.rect.top - 42;
+        return (
+          <div
+            className="fixed z-50"
+            style={{
+              left: `${centerX}px`,
+              top: `${top}px`,
+              transform: 'translateX(-50%)'
             }}
-            className="btn-primary py-1.5 px-3 text-xs shadow-lg"
+            onClick={(e) => e.stopPropagation()}
           >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>解析所选词组</span>
-          </button>
-        </div>
-      )}
+            <button
+              type="button"
+              onClick={() => {
+                window.getSelection()?.removeAllRanges();
+                setLookupTarget({
+                  sentence: customSelHint.sentence,
+                  tokenIndex: customSelHint.spanStart,
+                  spanStart: customSelHint.spanStart,
+                  spanEnd: customSelHint.spanEnd,
+                  anchorRect: customSelHint.rect
+                });
+                setCustomSelHint(null);
+              }}
+              className="btn-primary py-1.5 px-3 text-xs shadow-lg whitespace-nowrap"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>解析所选词组</span>
+            </button>
+          </div>
+        );
+      })()}
 
       {lookupTarget && (
         <PhrasePopover
@@ -2308,26 +2624,32 @@ export function ReaderPage() {
         />
       )}
 
-      <WebAiBridgeModal target={webAiTarget} onClose={() => setWebAiTarget(null)} />
+      {webAiTarget && (
+        <div className="relative z-[60]">
+          <WebAiBridgeModal target={webAiTarget} onClose={() => setWebAiTarget(null)} />
+        </div>
+      )}
 
       {isReadingAloud && tts.state.queue && (
         <div
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(560px,calc(100vw-24px))] surface-card rounded-2xl shadow-2xl border px-3 py-2.5"
+          className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-30 w-[min(560px,calc(100vw-24px))] surface-card rounded-2xl shadow-2xl border px-3 py-2.5"
           style={{ borderColor: 'var(--accent-primary)' }}
           onClick={(e) => e.stopPropagation()}
         >
           <div className="flex items-center gap-2">
             <button
               type="button"
+              aria-label="上一句"
               onClick={() => tts.prev()}
               disabled={tts.state.queue.index === 0}
               title="上一句"
-              className="p-1.5 rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer disabled:opacity-30 disabled:cursor-default"
+              className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer disabled:opacity-30 disabled:cursor-default"
             >
               <SkipBack className="w-4 h-4" />
             </button>
             <button
               type="button"
+              aria-label={tts.state.status === 'paused' ? '继续朗读' : '暂停朗读'}
               onClick={() => tts.togglePause()}
               title={tts.state.status === 'paused' ? '继续' : '暂停'}
               className="w-9 h-9 rounded-full flex items-center justify-center cursor-pointer shrink-0"
@@ -2343,9 +2665,10 @@ export function ReaderPage() {
             </button>
             <button
               type="button"
+              aria-label="下一句"
               onClick={() => tts.next()}
               title="下一句"
-              className="p-1.5 rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer"
+              className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer"
             >
               <SkipForward className="w-4 h-4" />
             </button>
@@ -2406,9 +2729,10 @@ export function ReaderPage() {
 
             <button
               type="button"
+              aria-label="停止朗读"
               onClick={() => tts.stop()}
               title="停止朗读"
-              className="p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer shrink-0"
+              className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -2429,7 +2753,7 @@ export function ReaderPage() {
 
       {!isReadingAloud && (tts.state.status !== 'idle' || tts.state.notice || tts.state.error) && (
         <div
-          className="fixed bottom-5 right-5 z-40 max-w-xs surface-card rounded-2xl px-3.5 py-2.5 shadow-xl border flex items-center gap-2.5 text-xs"
+          className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 z-30 max-w-xs surface-card rounded-2xl px-3.5 py-2.5 shadow-xl border flex items-center gap-2.5 text-xs"
           style={{
             borderColor: tts.state.error ? 'var(--tone-danger)' : 'var(--accent-primary)'
           }}
@@ -2467,18 +2791,20 @@ export function ReaderPage() {
           {tts.state.status !== 'idle' ? (
             <button
               type="button"
+              aria-label="停止朗读"
               onClick={() => tts.stop()}
               title="停止朗读"
-              className="p-1.5 rounded-lg hover:bg-black/5 text-secondary hover:text-primary cursor-pointer shrink-0"
+              className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg hover:bg-black/5 text-secondary hover:text-primary cursor-pointer shrink-0"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
             </button>
           ) : (
             <button
               type="button"
+              aria-label="关闭朗读提示"
               onClick={() => ttsPlayer.dismissMessage()}
               title="关闭"
-              className="p-1.5 rounded-lg hover:bg-black/5 text-muted hover:text-primary cursor-pointer shrink-0"
+              className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg hover:bg-black/5 text-muted hover:text-primary cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -2488,11 +2814,14 @@ export function ReaderPage() {
 
       {tocOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/45 flex"
+          className="fixed inset-0 z-[60] bg-black/45 flex"
           onClick={() => setTocOpen(false)}
         >
           <aside
-            className="w-80 max-w-[85vw] h-full border-r flex flex-col shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label="章节目录"
+            className="w-80 max-w-[85vw] h-dvh border-r flex flex-col shadow-2xl"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)'
@@ -2504,13 +2833,14 @@ export function ReaderPage() {
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               <div className="min-w-0">
-                <div className="font-bold text-sm truncate">{book.title}</div>
+                <div className="font-bold text-sm line-clamp-2">{book.title}</div>
                 <div className="text-[11px] text-muted">共 {chapters.length} 章</div>
               </div>
               <button
                 type="button"
+                aria-label="关闭目录"
                 onClick={() => setTocOpen(false)}
-                className="p-1.5 rounded-lg text-muted hover:text-primary cursor-pointer"
+                className="min-w-8 min-h-8 flex items-center justify-center rounded-lg text-muted hover:text-primary cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2535,7 +2865,7 @@ export function ReaderPage() {
                     }
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium line-clamp-1">{ch.title}</span>
+                      <span className="text-sm font-medium line-clamp-2">{ch.title}</span>
                       {ch.analysisStatus === 'done' && (
                         <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                       )}

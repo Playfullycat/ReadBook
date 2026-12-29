@@ -44,7 +44,15 @@ export function createSettingsRoutes(
     const body = await c.req.json().catch(() => ({}));
     const parsed = aiTestRequestSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json({ error: parsed.error.issues[0]?.message || '测试参数无效' }, 400);
+      return c.json(
+        {
+          ok: false,
+          model: '',
+          latencyMs: 0,
+          error: parsed.error.issues[0]?.message || '测试参数无效'
+        },
+        400
+      );
     }
 
     const runtime = settingsService.getAiRuntimeConfig();

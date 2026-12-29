@@ -58,8 +58,11 @@ export function resolveOrCreateAppSecret(dataDir: string, explicitSecret?: strin
   const secretFile = path.join(dataDir, '.app_secret');
   if (fs.existsSync(secretFile)) {
     const existing = fs.readFileSync(secretFile, 'utf8').trim();
-    if (existing.length >= 32) {
+    if (existing.length >= 16) {
       return existing;
+    }
+    if (existing.length > 0) {
+      throw new Error(`密钥文件 ${secretFile} 内容长度不足 16 个字符，拒绝自动覆盖以防已有加密数据失效`);
     }
   }
 
@@ -70,7 +73,10 @@ export function resolveOrCreateAppSecret(dataDir: string, explicitSecret?: strin
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
       const concurrent = fs.readFileSync(secretFile, 'utf8').trim();
-      if (concurrent.length >= 32) return concurrent;
+      if (concurrent.length >= 16) return concurrent;
+      if (concurrent.length > 0) {
+        throw new Error(`密钥文件 ${secretFile} 内容长度不足 16 个字符，拒绝自动覆盖以防已有加密数据失效`);
+      }
     }
     const tmpSecret = `${secretFile}.${process.pid}.tmp`;
     fs.writeFileSync(tmpSecret, generated, { encoding: 'utf8', mode: 0o600 });

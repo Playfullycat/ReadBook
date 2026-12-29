@@ -5,12 +5,75 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import JSZip from 'jszip';
 import type { DatabaseContext } from '../db/index.js';
+import { LATEST_SCHEMA_VERSION, runMigrations } from '../db/migrations.js';
 import type { ServerConfig } from '../config.js';
 
-const MAGIC_HEADER = Buffer.from('RDBK1', 'ascii'); // 5 bytes
+const MAGIC_HEADER = Buffer.from('RDBK1', 'ascii');
 const SALT_LEN = 16;
 const IV_LEN = 12;
 const TAG_LEN = 16;
+const MAX_ARCHIVE_ENTRIES = 2500;
+const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
+const MAX_DB_BYTES = 512 * 1024 * 1024;
+const MAX_BOOKS_TOTAL_BYTES = 512 * 1024 * 1024;
+const REQUIRED_CORE_TABLES = [
+  'settings',
+  'books',
+  'chapters',
+  'sentences',
+  'vocab_items',
+  'preprocess_jobs',
+  'training_sessions',
+  'backup_records'
+];
+
+async function readZipEntryBounded(
+  entry: JSZip.JSZipObject,
+  maxBytes: number,
+  overflowMessage: string
+): Promise<Buffer> {
+  if (maxBytes < 0) {
+    throw new Error(overflowMessage);
+  }
+  return new Promise<Buffer>((resolve, reject) => {
+    const stream = entry.nodeStream('nodebuffer') as NodeJS.ReadableStream & {
+      destroy?: (error?: Error) => void;
+    };
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      if (typeof stream.destroy === 'function') {
+        stream.destroy();
+      }
+      reject(err);
+    };
+
+    stream.on('data', (chunk: Buffer | Uint8Array | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        fail(new Error(overflowMessage));
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    stream.on('error', (err) => {
+      fail(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    stream.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, total));
+    });
+  });
+}
 
 export interface BackupManifest {
   formatVersion: number;
@@ -201,62 +264,80 @@ export async function inspectAndExtractBackupArchive(
     throw new Error('无效的备份文件：无法解压归档（请确认文件完整或是否为加密备份）');
   }
 
+  if (Object.keys(zip.files).length > MAX_ARCHIVE_ENTRIES) {
+    throw new Error('备份包内文件数量超出安全上限 (2500)');
+  }
+
   const manifestEntry = zip.file('manifest.json');
   const dbEntry = zip.file('readbook.db');
   if (!manifestEntry || !dbEntry) {
     throw new Error('无效的 ReadBook 备份包：缺少 manifest.json 或 readbook.db');
   }
 
+  const manifestBuf = await readZipEntryBounded(
+    manifestEntry,
+    MAX_MANIFEST_BYTES,
+    '备份包清单 manifest.json 体积超过安全上限 (1MB)'
+  );
   let manifest: BackupManifest;
   try {
-    manifest = JSON.parse(await manifestEntry.async('string')) as BackupManifest;
+    manifest = JSON.parse(manifestBuf.toString('utf8')) as BackupManifest;
   } catch {
     throw new Error('备份包清单 manifest.json 格式损坏');
   }
 
-  const dbBuffer = await dbEntry.async('nodebuffer');
-  const MAX_EXTRACTED_BYTES = 512 * 1024 * 1024;
-  const MAX_BOOK_ENTRIES = 5000;
-  if (dbBuffer.byteLength > MAX_EXTRACTED_BYTES) {
-    throw new Error('备份数据库体积超过安全上限 (512MB)');
+  if (
+    typeof manifest.schemaVersion !== 'number' ||
+    !Number.isInteger(manifest.schemaVersion) ||
+    manifest.schemaVersion < 1 ||
+    manifest.schemaVersion > LATEST_SCHEMA_VERSION
+  ) {
+    throw new Error('备份包数据库版本不兼容，请先升级 ReadBook 后再恢复');
   }
+
+  const dbBuffer = await readZipEntryBounded(
+    dbEntry,
+    MAX_DB_BYTES,
+    '备份数据库体积超过安全上限 (512MB)'
+  );
   const actualHash = sha256Hex(dbBuffer);
   if (!manifest.dbSha256 || actualHash !== manifest.dbSha256) {
     throw new Error('数据库校验失败（SHA-256 缺失或不匹配），备份文件可能已损坏');
   }
 
-  // Validate SQLite integrity & core tables in an isolated temp file
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readbook-verify-'));
   const verifyDbPath = path.join(tmpDir, 'verify.db');
   try {
     fs.writeFileSync(verifyDbPath, dbBuffer);
-    const checkDb = new DatabaseSync(verifyDbPath, { readOnly: true });
+    const verifyDb = new DatabaseSync(verifyDbPath);
     try {
-      const integrity = checkDb.prepare('PRAGMA integrity_check;').get() as
+      const integrity = verifyDb.prepare('PRAGMA integrity_check;').get() as
         | { integrity_check?: string }
         | undefined;
       if (integrity?.integrity_check !== 'ok') {
         throw new Error('SQLite 数据库完整性检查未通过');
       }
 
-      const tables = checkDb
+      const tables = verifyDb
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
         .all() as Array<{ name: string }>;
       const names = new Set(tables.map((t) => t.name));
-      for (const req of ['settings', 'books', 'chapters', 'sentences']) {
+      for (const req of REQUIRED_CORE_TABLES) {
         if (!names.has(req)) {
           throw new Error(`备份数据库缺少核心数据表：${req}`);
         }
       }
+
+      runMigrations(verifyDb);
     } finally {
-      checkDb.close();
+      verifyDb.close();
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
   const bookFiles: Array<{ relPath: string; data: Buffer }> = [];
-  let totalBytes = dbBuffer.byteLength;
+  let booksTotalBytes = 0;
   for (const [entryName, entry] of Object.entries(zip.files)) {
     if (entry.dir || !entryName.startsWith('books/')) continue;
     const rawRel = entryName.slice('books/'.length);
@@ -270,15 +351,13 @@ export async function inspectAndExtractBackupArchive(
     ) {
       continue;
     }
-    if (bookFiles.length >= MAX_BOOK_ENTRIES) {
-      throw new Error('备份包内书籍资源文件数量超出安全上限');
-    }
     const relPath = segments.join('/');
-    const data = await entry.async('nodebuffer');
-    totalBytes += data.byteLength;
-    if (totalBytes > MAX_EXTRACTED_BYTES) {
-      throw new Error('备份包解压总大小超出安全上限 (512MB)');
-    }
+    const data = await readZipEntryBounded(
+      entry,
+      MAX_BOOKS_TOTAL_BYTES - booksTotalBytes,
+      '备份包内书籍资源解压总大小超出安全上限 (512MB)'
+    );
+    booksTotalBytes += data.byteLength;
     bookFiles.push({ relPath, data });
   }
 

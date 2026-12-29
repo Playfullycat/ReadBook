@@ -111,18 +111,26 @@ interface ModelCompatHints {
 const MAX_COMPAT_CACHE_ENTRIES = 200;
 const modelCompatCache = new Map<string, ModelCompatHints>();
 
-function rememberCompatHint(key: string, patch: Partial<ModelCompatHints>): void {
-  const existing = modelCompatCache.get(key) ?? {};
+function mergeCompatHints(
+  base: Partial<ModelCompatHints>,
+  patch: Partial<ModelCompatHints>
+): Partial<ModelCompatHints> {
   const mergedOverrides =
-    patch.reasoningEffortOverrides || existing.reasoningEffortOverrides
-      ? { ...existing.reasoningEffortOverrides, ...patch.reasoningEffortOverrides }
+    patch.reasoningEffortOverrides || base.reasoningEffortOverrides
+      ? { ...base.reasoningEffortOverrides, ...patch.reasoningEffortOverrides }
       : undefined;
-  modelCompatCache.delete(key);
-  modelCompatCache.set(key, {
-    ...existing,
+  return {
+    ...base,
     ...patch,
     ...(mergedOverrides ? { reasoningEffortOverrides: mergedOverrides } : {})
-  });
+  };
+}
+
+function rememberCompatHint(key: string, patch: Partial<ModelCompatHints>): void {
+  if (Object.keys(patch).length === 0) return;
+  const existing = modelCompatCache.get(key) ?? {};
+  modelCompatCache.delete(key);
+  modelCompatCache.set(key, mergeCompatHints(existing, patch));
   if (modelCompatCache.size > MAX_COMPAT_CACHE_ENTRIES) {
     const oldestKey = modelCompatCache.keys().next().value;
     if (oldestKey !== undefined) {
@@ -211,10 +219,32 @@ function fallbackReasoningEffortValue(
 }
 
 function isUnsupportedStreamError(detail: string): boolean {
-  if (!/\bstream\b/i.test(detail)) return false;
-  return /unsupported|not supported|does not support|unknown|unrecognized|must be false|cannot be true/i.test(
+  return /['"`]?stream['"`]?\s+(?:is\s+)?(?:not supported|unsupported|must be false|cannot be true|not allowed|disabled)|(?:unsupported|unknown|unrecognized|unexpected|invalid)\s+(?:parameter|argument|field)\s*:?\s*['"`]?stream['"`]?|does not support\s+(?:the\s+)?['"`]?stream(?:ing)?['"`]?/i.test(
     detail
   );
+}
+
+function isUnsupportedResponseFormatError(detail: string): boolean {
+  if (/\bresponse_format\b/i.test(detail)) {
+    return /unsupported|not supported|does not support|unknown|unrecognized|unexpected|invalid|extra_forbidden|not allowed/i.test(
+      detail
+    );
+  }
+  return /['"`]?json_object['"`]?\s+(?:is\s+)?(?:not supported|unsupported|not allowed)|does not support\s+['"`]?json_object['"`]?/i.test(
+    detail
+  );
+}
+
+function extractPayloadErrorMessage(rawError: unknown): string {
+  if (typeof rawError === 'string') return rawError.trim();
+  if (
+    rawError &&
+    typeof rawError === 'object' &&
+    typeof (rawError as { message?: unknown }).message === 'string'
+  ) {
+    return (rawError as { message: string }).message.trim();
+  }
+  return '';
 }
 
 function extractMessageText(raw: unknown): string {
@@ -265,7 +295,7 @@ async function readStreamingOrJsonResponse(
     const dataStr = line.slice(5).trim();
     if (!dataStr || dataStr === '[DONE]') return;
     let parsed: {
-      error?: { message?: string };
+      error?: unknown;
       model?: string;
       choices?: Array<{
         finish_reason?: string | null;
@@ -283,8 +313,9 @@ async function readStreamingOrJsonResponse(
     } catch {
       return;
     }
-    if (parsed.error?.message) {
-      throw new Error(parsed.error.message);
+    const streamError = extractPayloadErrorMessage(parsed?.error);
+    if (streamError) {
+      throw new Error(streamError);
     }
     if (parsed.model) model = parsed.model;
     const choice = parsed.choices?.[0];
@@ -305,6 +336,7 @@ async function readStreamingOrJsonResponse(
     }
   };
 
+  let completed = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -330,7 +362,11 @@ async function readStreamingOrJsonResponse(
     if (sseBuffer.trim()) {
       processLine(sseBuffer);
     }
+    completed = true;
   } finally {
+    if (!completed) {
+      await reader.cancel().catch(() => undefined);
+    }
     reader.releaseLock();
   }
 
@@ -348,6 +384,7 @@ async function readStreamingOrJsonResponse(
 
 function parseNonStreamingCompletionJson(rawText: string): ParsedCompletionPayload {
   let data: {
+    error?: unknown;
     model?: string;
     choices?: Array<{
       finish_reason?: string;
@@ -363,6 +400,15 @@ function parseNonStreamingCompletionJson(rawText: string): ParsedCompletionPaylo
     data = JSON.parse(rawText);
   } catch {
     throw new Error(`模型接口返回了非 JSON 响应: ${rawText.slice(0, 160)}`);
+  }
+
+  if (!data || typeof data !== 'object') {
+    throw new Error(`模型接口返回了无效的 JSON 响应: ${rawText.slice(0, 160)}`);
+  }
+
+  const payloadError = extractPayloadErrorMessage(data.error);
+  if (payloadError) {
+    throw new Error(payloadError);
   }
 
   const choice = data.choices?.[0];
@@ -451,6 +497,7 @@ export async function createChatCompletion(
     }
     const triedTokenParams = new Set<TokenLimitParam>();
     const triedEfforts = new Set<string>();
+    let pendingCompatHints: Partial<ModelCompatHints> = {};
 
     for (let attempt = 0; attempt < 8; attempt++) {
       triedTokenParams.add(tokenLimitParam);
@@ -499,19 +546,14 @@ export async function createChatCompletion(
         const rawText = await response.text();
         let detail = rawText.slice(0, 400);
         try {
-          const parsed = JSON.parse(rawText) as { error?: { message?: string } };
-          if (parsed.error?.message) {
-            detail = parsed.error.message;
+          const parsed = JSON.parse(rawText) as { error?: unknown };
+          const errMsg = extractPayloadErrorMessage(parsed?.error);
+          if (errMsg) {
+            detail = errMsg;
           }
         } catch {
-          // Keep rawText slice
         }
         if (response.status === 400 || response.status === 422) {
-          if (useStream && isUnsupportedStreamError(detail)) {
-            useStream = false;
-            rememberCompatHint(cacheKey, { disableStream: true });
-            continue;
-          }
           if (
             options.maxTokens !== undefined &&
             tokenLimitParam !== 'omit' &&
@@ -525,21 +567,23 @@ export async function createChatCompletion(
                   : 'omit';
             if (!triedTokenParams.has(nextTokenParam)) {
               tokenLimitParam = nextTokenParam;
-              rememberCompatHint(cacheKey, { tokenLimitParam });
+              pendingCompatHints = mergeCompatHints(pendingCompatHints, { tokenLimitParam });
               continue;
             }
           }
           if (activeReasoningEffort && isReasoningEffortError(detail)) {
             if (isReasoningEffortParamUnsupported(detail)) {
               activeReasoningEffort = undefined;
-              rememberCompatHint(cacheKey, { disableReasoningEffort: true });
+              pendingCompatHints = mergeCompatHints(pendingCompatHints, {
+                disableReasoningEffort: true
+              });
               continue;
             }
             const nextEffort = fallbackReasoningEffortValue(activeReasoningEffort);
             if (nextEffort === 'omit' || triedEfforts.has(nextEffort)) {
               activeReasoningEffort = undefined;
               if (requestedEffort) {
-                rememberCompatHint(cacheKey, {
+                pendingCompatHints = mergeCompatHints(pendingCompatHints, {
                   reasoningEffortOverrides: { [requestedEffort]: 'omit' }
                 });
               }
@@ -550,7 +594,7 @@ export async function createChatCompletion(
               omitTemperature = true;
             }
             if (requestedEffort) {
-              rememberCompatHint(cacheKey, {
+              pendingCompatHints = mergeCompatHints(pendingCompatHints, {
                 reasoningEffortOverrides: { [requestedEffort]: nextEffort }
               });
             }
@@ -558,12 +602,23 @@ export async function createChatCompletion(
           }
           if (!omitTemperature && isUnsupportedTemperatureError(detail)) {
             omitTemperature = true;
-            rememberCompatHint(cacheKey, { omitTemperature: true });
+            pendingCompatHints = mergeCompatHints(pendingCompatHints, { omitTemperature: true });
             continue;
           }
-          if (useResponseFormat && /response_format|json_object/i.test(detail)) {
+          if (useStream && isUnsupportedStreamError(detail)) {
+            useStream = false;
+            if (totalTimer) {
+              clearTimeout(totalTimer);
+              totalTimer = null;
+            }
+            pendingCompatHints = mergeCompatHints(pendingCompatHints, { disableStream: true });
+            continue;
+          }
+          if (useResponseFormat && isUnsupportedResponseFormatError(detail)) {
             useResponseFormat = false;
-            rememberCompatHint(cacheKey, { disableResponseFormat: true });
+            pendingCompatHints = mergeCompatHints(pendingCompatHints, {
+              disableResponseFormat: true
+            });
             continue;
           }
         }
@@ -588,6 +643,8 @@ export async function createChatCompletion(
         }
         throw new Error('模型返回内容为空，请检查接口格式或模型名称');
       }
+
+      rememberCompatHint(cacheKey, pendingCompatHints);
 
       return {
         content: parsed.content,

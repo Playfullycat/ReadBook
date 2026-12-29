@@ -67,7 +67,7 @@ docker compose up -d
 
 ## 本地开发指南
 
-环境要求：**Node.js >= 22.13**（推荐 Node 24 LTS，内置 `node:sqlite`）。
+环境要求：**Node.js >= 22.16**（推荐 Node 24 LTS，内置 `node:sqlite`）。
 
 ```bash
 # 安装依赖

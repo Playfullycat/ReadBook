@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   DEFAULT_TTS_SETTINGS,
@@ -57,9 +57,30 @@ interface TtsSettingsSectionProps {
   ttsPublic?: TtsSettingsPublic;
   aiBaseUrl?: string;
   aiHasApiKey?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
+const FISH_SEARCH_PRESETS = ['audiobook', 'narrator', 'british', 'american'] as const;
+
 const PREVIEW_MAIN = '__tts_preview__';
+
+const SETTINGS_PREVIEW_EXACT_IDS = new Set([PREVIEW_MAIN, 'fish-current']);
+const SETTINGS_PREVIEW_PREFIXES = [
+  'fish-sample:',
+  'fish-synth:',
+  'browser-voice:',
+  'catalog:',
+  'settings:',
+  'voice:'
+];
+
+function isSettingsPreviewId(activeId: string | null): boolean {
+  if (!activeId) return false;
+  return (
+    SETTINGS_PREVIEW_EXACT_IDS.has(activeId) ||
+    SETTINGS_PREVIEW_PREFIXES.some((prefix) => activeId.startsWith(prefix))
+  );
+}
 
 const PROVIDER_ICONS: Record<TtsProvider, typeof Laptop> = {
   browser: Laptop,
@@ -231,6 +252,7 @@ function SecretField({
               type="button"
               onClick={onClear}
               title="清除已保存的密钥"
+              aria-label="清除已保存的密钥"
               className="text-muted hover:text-red-600 cursor-pointer"
             >
               <Trash2 className="w-3 h-3" />
@@ -283,7 +305,7 @@ function FishVoiceBrowser({
   const keyAvailable = apiKeyInput.trim().length > 0 || hasSavedKey;
 
   const voicesQuery = useInfiniteQuery({
-    queryKey: ['fish-voices', tab, query, apiKeyInput.trim().slice(-6), hasSavedKey],
+    queryKey: ['fish-voices', tab, query, apiKeyInput.trim(), hasSavedKey],
     queryFn: ({ pageParam }) =>
       api.listFishVoices({
         apiKey: apiKeyInput.trim() || undefined,
@@ -317,16 +339,15 @@ function FishVoiceBrowser({
 
   return (
     <div
-      className="rounded-xl border overflow-hidden"
+      className="rounded-xl border overflow-hidden overflow-x-hidden min-w-0 max-w-full"
       style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
     >
-      {/* Toolbar */}
       <div
-        className="flex flex-wrap items-center gap-2 p-3 border-b"
+        className="flex flex-wrap items-center gap-2 p-2.5 sm:p-3 border-b min-w-0 max-w-full"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div
-          className="inline-flex p-0.5 rounded-lg border text-xs font-medium"
+          className="inline-flex p-0.5 rounded-lg border text-xs font-medium shrink-0"
           style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
         >
           {(
@@ -339,7 +360,7 @@ function FishVoiceBrowser({
               key={t.id}
               type="button"
               onClick={() => setTab(t.id)}
-              className="px-3 py-1 rounded-md cursor-pointer transition-colors"
+              className="px-3 py-1 rounded-md cursor-pointer transition-colors whitespace-nowrap"
               style={
                 tab === t.id
                   ? {
@@ -355,21 +376,48 @@ function FishVoiceBrowser({
           ))}
         </div>
 
-        <div className="relative flex-1 min-w-[180px]">
+        <div className="relative flex-1 min-w-[160px] w-full sm:w-auto">
           <Search className="w-3.5 h-3.5 text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             value={queryInput}
             onChange={(e) => setQueryInput(e.target.value)}
             placeholder={tab === 'mine' ? '搜索我的音色...' : '搜索音色，如 narrator / british / female'}
-            className="input-editorial text-xs"
+            className="input-editorial text-xs w-full min-w-0"
             style={{ paddingLeft: '2rem', paddingTop: '0.4rem', paddingBottom: '0.4rem' }}
           />
         </div>
+
+        {tab === 'discover' && (
+          <div className="flex flex-wrap items-center gap-1.5 w-full min-w-0">
+            <span className="text-[11px] text-muted shrink-0">推荐筛选：</span>
+            {FISH_SEARCH_PRESETS.map((preset) => {
+              const active = queryInput.trim().toLowerCase() === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => {
+                    const next = active ? '' : preset;
+                    setQueryInput(next);
+                    setQuery(next);
+                  }}
+                  className="px-2.5 py-1 rounded-full text-[11px] font-medium border cursor-pointer transition-colors"
+                  style={{
+                    borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                    backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                    color: active ? 'var(--accent-primary)' : 'var(--text-secondary)'
+                  }}
+                >
+                  {preset}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
-      {/* Results */}
-      <div className="p-3 max-h-[380px] overflow-y-auto">
+      <div className="p-2.5 sm:p-3 max-h-[380px] overflow-y-auto overflow-x-hidden min-w-0 max-w-full">
         {tab === 'mine' && !keyAvailable ? (
           <div className="text-xs text-muted text-center py-8">
             填写 Fish Audio API Key 后即可查看你自己克隆 / 收藏的音色
@@ -382,7 +430,7 @@ function FishVoiceBrowser({
         ) : voicesQuery.isError ? (
           <div className="text-xs text-red-600 bg-red-500/10 border border-red-500/20 rounded-lg p-3 flex items-start gap-2">
             <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>
+            <span className="min-w-0 break-words">
               {voicesQuery.error instanceof Error ? voicesQuery.error.message : '加载失败'}
               {!keyAvailable && '（可先填写 API Key 再试）'}
             </span>
@@ -392,7 +440,7 @@ function FishVoiceBrowser({
             {tab === 'mine' ? '你还没有自己的音色，可以在 fish.audio 上克隆或收藏' : '没有找到匹配的音色，换个关键词试试'}
           </div>
         ) : (
-          <div className="grid sm:grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0 max-w-full">
             {items.map((v) => {
               const selected = v.id === selectedId;
               const sampleId = `fish-sample:${v.id}`;
@@ -400,57 +448,55 @@ function FishVoiceBrowser({
               return (
                 <div
                   key={v.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelect(v)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onSelect(v);
-                    }
-                  }}
-                  className="flex items-center gap-2.5 rounded-xl p-2.5 border cursor-pointer transition-colors"
+                  className="flex items-center gap-2 rounded-xl p-2 sm:p-2.5 border transition-colors min-w-0 max-w-full overflow-hidden"
                   style={{
                     borderColor: selected ? 'var(--accent-primary)' : 'var(--border-subtle)',
                     backgroundColor: selected ? 'var(--accent-soft)' : 'var(--bg-surface)'
                   }}
                 >
-                  <div
-                    className="w-10 h-10 rounded-lg shrink-0 overflow-hidden relative flex items-center justify-center text-sm font-bold"
-                    style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--accent-primary)' }}
+                  <button
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => onSelect(v)}
+                    className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer bg-transparent border-0 p-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
                   >
-                    <span>{v.title.slice(0, 1).toUpperCase()}</span>
-                    {v.coverUrl && (
-                      <img
-                        src={v.coverUrl}
-                        alt=""
-                        loading="lazy"
-                        className="absolute inset-0 w-full h-full object-cover"
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none';
-                        }}
-                      />
-                    )}
-                  </div>
+                    <div
+                      className="w-10 h-10 rounded-lg shrink-0 overflow-hidden relative flex items-center justify-center text-sm font-bold"
+                      style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--accent-primary)' }}
+                    >
+                      <span>{v.title.slice(0, 1).toUpperCase()}</span>
+                      {v.coverUrl && (
+                        <img
+                          src={v.coverUrl}
+                          alt=""
+                          loading="lazy"
+                          className="absolute inset-0 w-full h-full object-cover"
+                          onError={(e) => {
+                            e.currentTarget.style.display = 'none';
+                          }}
+                        />
+                      )}
+                    </div>
 
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-semibold truncate">{v.title}</span>
-                      {selected && (
-                        <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-                      )}
+                    <div className="min-w-0 flex-1 overflow-hidden">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-xs font-semibold truncate">{v.title}</span>
+                        {selected && (
+                          <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                        )}
+                      </div>
+                      <div className="text-[11px] text-muted truncate flex items-center gap-1.5 min-w-0 overflow-hidden">
+                        {v.authorName && <span className="truncate">@{v.authorName}</span>}
+                        {v.likeCount > 0 && (
+                          <span className="inline-flex items-center gap-0.5 shrink-0">
+                            <Heart className="w-2.5 h-2.5" />
+                            {formatCount(v.likeCount)}
+                          </span>
+                        )}
+                        {v.tags.length > 0 && <span className="truncate">· {v.tags.slice(0, 2).join(' / ')}</span>}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-muted truncate flex items-center gap-1.5">
-                      {v.authorName && <span className="truncate">@{v.authorName}</span>}
-                      {v.likeCount > 0 && (
-                        <span className="inline-flex items-center gap-0.5 shrink-0">
-                          <Heart className="w-2.5 h-2.5" />
-                          {formatCount(v.likeCount)}
-                        </span>
-                      )}
-                      {v.tags.length > 0 && <span className="truncate">· {v.tags.slice(0, 2).join(' / ')}</span>}
-                    </div>
-                  </div>
+                  </button>
 
                   <div className="flex items-center gap-1 shrink-0">
                     {v.sampleAudioUrl ? (
@@ -499,7 +545,12 @@ function FishVoiceBrowser({
 /*                                Main section                                */
 /* -------------------------------------------------------------------------- */
 
-export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSettingsSectionProps) {
+export function TtsSettingsSection({
+  ttsPublic,
+  aiBaseUrl,
+  aiHasApiKey,
+  onDirtyChange
+}: TtsSettingsSectionProps) {
   const queryClient = useQueryClient();
   const playback = useTtsState();
   const browserVoices = useBrowserVoices();
@@ -517,12 +568,21 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const publicFingerprint = ttsPublic ? JSON.stringify(ttsSettingsToUpdatePayload(ttsPublic)) : '';
+  const lastSyncedFpRef = useRef<string>(publicFingerprint);
+  const draftRef = useRef<TtsSettingsPublic>(draft);
 
   useEffect(() => {
-    if (ttsPublic) setDraft(ttsPublic);
-    // Only resync when the persisted TTS settings actually change
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [publicFingerprint]);
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    if (!ttsPublic) return;
+    const currentDraftFp = JSON.stringify(ttsSettingsToUpdatePayload(draftRef.current));
+    if (lastSyncedFpRef.current === '' || currentDraftFp === lastSyncedFpRef.current) {
+      lastSyncedFpRef.current = publicFingerprint;
+      setDraft(ttsPublic);
+    }
+  }, [ttsPublic, publicFingerprint]);
 
   const cacheStatsQuery = useQuery({
     queryKey: ['tts-cache'],
@@ -541,28 +601,36 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
     apiKeyInput.trim().length > 0 ||
     fishKeyInput.trim().length > 0;
 
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
   const sample = sampleText.trim() || TTS_SAMPLE_SENTENCES[0];
 
-  /* ------------------------------- Mutations ------------------------------ */
-
   const saveMutation = useMutation({
-    mutationFn: (extra: { clearApiKey?: boolean; clearFishApiKey?: boolean }) =>
-      api.updateTtsSettings({
-        ...ttsSettingsToUpdatePayload(draft),
-        apiKey: extra.clearApiKey ? undefined : apiKeyInput.trim() || undefined,
-        fishApiKey: extra.clearFishApiKey ? undefined : fishKeyInput.trim() || undefined,
+    mutationFn: (extra: { clearApiKey?: boolean; clearFishApiKey?: boolean }) => {
+      const isClear = Boolean(extra.clearApiKey || extra.clearFishApiKey);
+      const base = isClear && ttsPublic ? ttsPublic : draft;
+      return api.updateTtsSettings({
+        ...ttsSettingsToUpdatePayload(base),
+        apiKey: isClear ? undefined : apiKeyInput.trim() || undefined,
+        fishApiKey: isClear ? undefined : fishKeyInput.trim() || undefined,
         clearApiKey: extra.clearApiKey,
         clearFishApiKey: extra.clearFishApiKey
-      }),
+      });
+    },
     onSuccess: (updated, extra) => {
+      const isClear = Boolean(extra.clearApiKey || extra.clearFishApiKey);
       queryClient.setQueryData(['settings'], updated);
+      if (!isClear) {
+        lastSyncedFpRef.current = JSON.stringify(ttsSettingsToUpdatePayload(updated.tts));
+        setDraft(updated.tts);
+        setApiKeyInput('');
+        setFishKeyInput('');
+      }
       ttsPlayer.clearClientCache();
-      if (!extra.clearApiKey) setApiKeyInput('');
-      if (!extra.clearFishApiKey) setFishKeyInput('');
       setErrorMsg(null);
-      setSaveMsg(
-        extra.clearApiKey || extra.clearFishApiKey ? '已清除保存的密钥' : '已保存，阅读器将使用新的朗读设置'
-      );
+      setSaveMsg(isClear ? '已清除保存的密钥' : '已保存，阅读器将使用新的朗读设置');
       window.setTimeout(() => setSaveMsg(null), 3500);
       queryClient.invalidateQueries({ queryKey: ['fish-voices'] });
       queryClient.invalidateQueries({ queryKey: ['tts-chapter-status'] });
@@ -609,8 +677,7 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
 
   useEffect(() => {
     return () => {
-      const snap = ttsPlayer.getSnapshot();
-      if (snap.activeId?.startsWith('settings:') || snap.activeId?.startsWith('voice:')) {
+      if (isSettingsPreviewId(ttsPlayer.getSnapshot().activeId)) {
         ttsPlayer.stop();
       }
     };
@@ -683,14 +750,27 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
 
   const activeCustomPreset = TTS_CUSTOM_PRESETS.find((p) => p.baseUrl === draft.baseUrl.trim());
 
+  const activeOpenAiPresetId = activeOpenAiPreset?.id;
+  const activeCustomPresetId = activeCustomPreset?.id;
+  const activePresetVoiceGroup = (
+    draft.provider === 'custom_http' ? activeCustomPreset : activeOpenAiPreset
+  )?.voiceGroup;
+  const draftVoiceRef = useRef(draft.voice);
+  const activePresetVoiceGroupRef = useRef<TtsVoiceOption['group'] | undefined>(
+    activePresetVoiceGroup
+  );
+
+  useEffect(() => {
+    draftVoiceRef.current = draft.voice;
+    activePresetVoiceGroupRef.current = activePresetVoiceGroup;
+  }, [draft.voice, activePresetVoiceGroup]);
+
   const [voiceGroup, setVoiceGroup] = useState<TtsVoiceOption['group']>('openai');
   useEffect(() => {
-    const byVoice = TTS_VOICE_CATALOG.find((v) => v.id === draft.voice)?.group;
-    const preset = draft.provider === 'custom_http' ? activeCustomPreset : activeOpenAiPreset;
-    const next = byVoice ?? preset?.voiceGroup;
+    const byVoice = TTS_VOICE_CATALOG.find((v) => v.id === draftVoiceRef.current)?.group;
+    const next = byVoice ?? activePresetVoiceGroupRef.current;
     if (next) setVoiceGroup(next);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft.provider, activeOpenAiPreset?.id, activeCustomPreset?.id]);
+  }, [draft.provider, activeOpenAiPresetId, activeCustomPresetId]);
 
   const applySubPreset = (p: TtsSubPreset) => {
     update({
@@ -714,13 +794,18 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
     update({ accent, browserVoiceName: keepVoice ? draft.browserVoiceName : '' });
   };
 
+  const availableVoiceGroups = (Object.keys(VOICE_GROUP_LABELS) as TtsVoiceOption['group'][]).filter(
+    (g) => (draft.provider === 'custom_http' ? g === 'openai' || g === 'elevenlabs' : g !== 'elevenlabs')
+  );
+  const effectiveVoiceGroup = availableVoiceGroups.includes(voiceGroup)
+    ? voiceGroup
+    : availableVoiceGroups[0];
+
   const savedProvider = ttsPublic?.provider;
   const isPreviewBusy = isActive(playback, PREVIEW_MAIN);
 
-  /* -------------------------------- Render -------------------------------- */
-
   return (
-    <section className="surface-card rounded-2xl p-6 space-y-6">
+    <section className="surface-card rounded-2xl p-4 sm:p-6 space-y-6 min-w-0 max-w-full overflow-x-hidden">
       {/* Header */}
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div className="flex items-center gap-3">
@@ -758,28 +843,41 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
         </div>
       </div>
 
-      {/* Step 1: Engine */}
       <div className="space-y-2.5">
         <SectionLabel>朗读引擎</SectionLabel>
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
           {TTS_PROVIDER_OPTIONS.map((opt) => {
             const selected = draft.provider === opt.id;
+            const isSavedActive = savedProvider === opt.id;
+            const isDraftUnsaved =
+              selected && savedProvider !== undefined && savedProvider !== opt.id;
             const Icon = PROVIDER_ICONS[opt.id];
             return (
               <button
                 key={opt.id}
                 type="button"
+                aria-pressed={selected}
                 onClick={() => update({ provider: opt.id })}
-                className="relative text-left rounded-xl p-3.5 border-2 transition-colors cursor-pointer"
+                className="relative text-left rounded-xl p-3 sm:p-3.5 border-2 transition-colors cursor-pointer min-w-0"
                 style={{
-                  borderColor: selected ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                  borderColor: isDraftUnsaved
+                    ? 'var(--tone-warn)'
+                    : selected
+                      ? 'var(--accent-primary)'
+                      : 'var(--border-subtle)',
                   backgroundColor: selected ? 'var(--accent-soft)' : 'var(--bg-canvas)'
                 }}
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <Icon
-                    className="w-4.5 h-4.5"
-                    style={{ color: selected ? 'var(--accent-primary)' : 'var(--text-secondary)' }}
+                    className="w-4.5 h-4.5 shrink-0"
+                    style={{
+                      color: isDraftUnsaved
+                        ? 'var(--tone-warn)'
+                        : selected
+                          ? 'var(--accent-primary)'
+                          : 'var(--text-secondary)'
+                    }}
                   />
                   <span
                     className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full"
@@ -793,12 +891,24 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
                 </div>
                 <div className="text-sm font-semibold mt-2">{opt.label}</div>
                 <div className="text-[11px] text-muted mt-0.5 leading-snug">{opt.description}</div>
-                {savedProvider === opt.id && (
+                {isSavedActive && (
                   <div
-                    className="text-[10px] font-medium mt-1.5 inline-flex items-center gap-1"
-                    style={{ color: 'var(--accent-primary)' }}
+                    className="text-[10px] font-semibold mt-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full"
+                    style={{
+                      color: 'var(--accent-primary)',
+                      backgroundColor: 'var(--bg-surface)'
+                    }}
                   >
-                    <CheckCircle2 className="w-3 h-3" /> 当前使用中
+                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                    <span>当前已启用</span>
+                  </div>
+                )}
+                {isDraftUnsaved && (
+                  <div
+                    className="text-[10px] font-semibold mt-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/15"
+                    style={{ color: 'var(--tone-warn)' }}
+                  >
+                    <span>编辑中 · 待保存</span>
                   </div>
                 )}
               </button>
@@ -807,9 +917,8 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
         </div>
       </div>
 
-      {/* Step 2: Engine-specific panel */}
       <div
-        className="rounded-2xl border p-4 sm:p-5 space-y-5"
+        className="rounded-2xl border p-3.5 sm:p-4 space-y-5 min-w-0 max-w-full"
         style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-subtle)' }}
       >
         {/* ---------------- Browser ---------------- */}
@@ -868,43 +977,44 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
                     return (
                       <div
                         key={v.name || '__auto__'}
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => update({ browserVoiceName: v.name })}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') update({ browserVoiceName: v.name });
-                        }}
-                        className="flex items-center gap-3 px-3 py-2 cursor-pointer transition-colors"
+                        className="flex items-center gap-2 px-3 py-2 transition-colors min-w-0"
                         style={{
                           borderColor: 'var(--border-subtle)',
                           backgroundColor: selected ? 'var(--accent-soft)' : undefined
                         }}
                       >
-                        <span
-                          className="w-4 h-4 rounded-full border-2 shrink-0 flex items-center justify-center"
-                          style={{ borderColor: selected ? 'var(--accent-primary)' : 'var(--border-strong)' }}
+                        <button
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => update({ browserVoiceName: v.name })}
+                          className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer bg-transparent border-0 p-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
                         >
-                          {selected && (
-                            <span className="w-2 h-2 rounded-full" style={{ backgroundColor: 'var(--accent-primary)' }} />
-                          )}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-medium truncate">
-                            {v.auto ? `自动选择最佳音色（${ACCENT_SHORT[draft.accent]}）` : cleanBrowserVoiceName(v.name)}
-                          </div>
-                          {!v.auto && <div className="text-[10px] text-muted truncate">{v.name}</div>}
-                        </div>
-                        {!v.auto && (
-                          <span className="text-[10px] text-muted shrink-0">{v.lang}</span>
-                        )}
-                        {!v.auto && v.natural && (
                           <span
-                            className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full shrink-0"
-                            style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-primary)' }}
+                            className="w-4 h-4 rounded-full border-2 shrink-0 flex items-center justify-center"
+                            style={{ borderColor: selected ? 'var(--accent-primary)' : 'var(--border-strong)' }}
                           >
-                            自然
+                            {selected && (
+                              <span className="w-2 h-2 rounded-full" style={{ backgroundColor: 'var(--accent-primary)' }} />
+                            )}
                           </span>
-                        )}
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-medium truncate">
+                              {v.auto ? `自动选择最佳音色（${ACCENT_SHORT[draft.accent]}）` : cleanBrowserVoiceName(v.name)}
+                            </div>
+                            {!v.auto && <div className="text-[10px] text-muted truncate">{v.name}</div>}
+                          </div>
+                          {!v.auto && (
+                            <span className="text-[10px] text-muted shrink-0 hidden min-[420px]:inline">{v.lang}</span>
+                          )}
+                          {!v.auto && v.natural && (
+                            <span
+                              className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full shrink-0"
+                              style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-primary)' }}
+                            >
+                              自然
+                            </span>
+                          )}
+                        </button>
                         <PreviewButton
                           id={previewId}
                           size="sm"
@@ -918,8 +1028,8 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
               )}
 
               {browserVoices.length > 0 && !hasNaturalVoices && (
-                <div className="text-[11px] text-[color:var(--tone-warn)] flex items-start gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <div className="rounded-xl border p-3.5 surface-subtle text-[11px] leading-relaxed text-secondary flex items-start gap-2">
+                  <Sparkles className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--tone-warn)' }} />
                   <span>
                     当前浏览器只有机械感较强的系统语音。用 Microsoft Edge 打开可获得 Aria / Jenny 等免费「自然」音色，或改用 Fish Audio。
                   </span>
@@ -1012,7 +1122,7 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
             <div className="space-y-2">
               <SectionLabel hint="点击卡片选用，▶ 试听官方示例不消耗额度">音色</SectionLabel>
               <div
-                className="flex items-center gap-3 rounded-xl border p-3"
+                className="flex items-center gap-3 rounded-xl border p-3 min-w-0 max-w-full"
                 style={{ borderColor: 'var(--accent-primary)', backgroundColor: 'var(--bg-canvas)' }}
               >
                 <Fish className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
@@ -1034,8 +1144,9 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
                   <button
                     type="button"
                     title="改用默认音色"
+                    aria-label="改用默认音色"
                     onClick={() => update({ fishVoiceId: '', fishVoiceLabel: '' })}
-                    className="p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
+                    className="p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer shrink-0"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -1051,13 +1162,13 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
                 onSynthPreview={(v) => void previewRemote(`fish-synth:${v.id}`, { fishVoiceId: v.id })}
               />
 
-              <div className="flex gap-2">
+              <div className="flex flex-col sm:flex-row gap-2">
                 <input
                   type="text"
                   value={manualFishId}
                   onChange={(e) => setManualFishId(e.target.value)}
                   placeholder="或粘贴 fish.audio 音色页链接 / 32 位音色 ID"
-                  className="input-editorial text-xs"
+                  className="input-editorial text-xs min-w-0 flex-1"
                 />
                 <button
                   type="button"
@@ -1269,14 +1380,14 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
             {draft.customMethod === 'POST' && (
               <div className="space-y-1.5">
                 <label htmlFor="tts-body-template" className="block text-xs font-medium text-secondary">
-                  请求体模板
+                  请求体模板 (JSON)
                 </label>
                 <textarea
                   id="tts-body-template"
-                  rows={3}
+                  rows={6}
                   value={draft.customBodyTemplate}
                   onChange={(e) => update({ customBodyTemplate: e.target.value })}
-                  className="input-editorial font-reading-mono text-xs"
+                  className="input-editorial min-h-[140px] font-reading-mono text-xs leading-relaxed resize-y"
                 />
                 <div className="text-[11px] text-muted">
                   可用占位符：{'{{text}} {{voice}} {{speed}} {{lang}} {{model}} {{format}} {{apiKey}}'}。接口需直接返回音频，或返回含 base64 音频的 JSON。
@@ -1286,60 +1397,58 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
           </>
         )}
 
-        {/* ---------------- Voice catalog (OpenAI / custom) ---------------- */}
         {(draft.provider === 'openai_compatible' || draft.provider === 'custom_http') && (
           <div className="space-y-2">
             <SectionLabel
               hint={
                 <div className="flex flex-wrap gap-1">
-                  {(Object.keys(VOICE_GROUP_LABELS) as TtsVoiceOption['group'][])
-                    .filter((g) => (draft.provider === 'custom_http' ? g === 'elevenlabs' : g !== 'elevenlabs'))
-                    .map((g) => (
-                      <button
-                        key={g}
-                        type="button"
-                        onClick={() => setVoiceGroup(g)}
-                        className="px-2 py-0.5 rounded-md text-[11px] cursor-pointer"
-                        style={{
-                          backgroundColor: voiceGroup === g ? 'var(--accent-soft)' : 'transparent',
-                          color: voiceGroup === g ? 'var(--accent-primary)' : 'var(--text-muted)'
-                        }}
-                      >
-                        {VOICE_GROUP_LABELS[g]}
-                      </button>
-                    ))}
+                  {availableVoiceGroups.map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      onClick={() => setVoiceGroup(g)}
+                      className="px-2 py-0.5 rounded-md text-[11px] cursor-pointer"
+                      style={{
+                        backgroundColor: effectiveVoiceGroup === g ? 'var(--accent-soft)' : 'transparent',
+                        color: effectiveVoiceGroup === g ? 'var(--accent-primary)' : 'var(--text-muted)'
+                      }}
+                    >
+                      {VOICE_GROUP_LABELS[g]}
+                    </button>
+                  ))}
                 </div>
               }
             >
-              音色
+              {draft.provider === 'custom_http'
+                ? '常见兼容音色预设（OpenAI / ElevenLabs）'
+                : '音色'}
             </SectionLabel>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
-              {TTS_VOICE_CATALOG.filter((v) => v.group === voiceGroup).map((v) => {
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 min-w-0">
+              {TTS_VOICE_CATALOG.filter((v) => v.group === effectiveVoiceGroup).map((v) => {
                 const selected = draft.voice === v.id;
                 const previewId = `catalog:${v.id}`;
                 return (
                   <div
                     key={v.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => update({ voice: v.id })}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') update({ voice: v.id });
-                    }}
-                    className="flex items-center gap-2 rounded-xl p-2.5 border cursor-pointer transition-colors"
+                    className="flex items-center gap-2 rounded-xl p-2.5 border transition-colors min-w-0"
                     style={{
                       borderColor: selected ? 'var(--accent-primary)' : 'var(--border-subtle)',
                       backgroundColor: selected ? 'var(--accent-soft)' : 'var(--bg-canvas)'
                     }}
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => update({ voice: v.id })}
+                      className="flex-1 min-w-0 text-left cursor-pointer bg-transparent border-0 p-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+                    >
+                      <div className="flex items-center gap-1 min-w-0">
                         <span className="text-xs font-semibold truncate">{v.label}</span>
                         {v.accent && <span className="text-[10px] text-muted shrink-0">{ACCENT_SHORT[v.accent]}</span>}
                       </div>
                       <div className="text-[10px] text-muted truncate">{v.style}</div>
-                    </div>
+                    </button>
                     <PreviewButton
                       id={previewId}
                       size="sm"
@@ -1593,7 +1702,7 @@ export function TtsSettingsSection({ ttsPublic, aiBaseUrl, aiHasApiKey }: TtsSet
             <div className="text-xs font-medium" style={{ color: 'var(--accent-primary)' }}>
               合成成功 · {(testResult.latencyMs / 1000).toFixed(1)}s · {formatBytes(testResult.byteLength ?? 0)}
             </div>
-            {lastAudioSrc && <audio controls src={lastAudioSrc} className="h-8 flex-1 min-w-[200px]" />}
+            {lastAudioSrc && <audio controls src={lastAudioSrc} className="h-8 flex-1 min-w-0 max-w-full w-full sm:w-auto" />}
           </div>
         )}
         {playback.error && isActive(playback, PREVIEW_MAIN) === false && playback.error.includes('拦截') && (

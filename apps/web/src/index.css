@@ -124,6 +124,17 @@
   background-color: var(--hover-overlay) !important;
 }
 
+[data-theme="dark"] .text-red-600,
+[data-theme="dark"] .text-red-700,
+[data-theme="dark"] .hover\:text-red-600:hover {
+  color: var(--tone-danger) !important;
+}
+
+select option {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+}
+
 input[type="range"],
 input[type="checkbox"],
 input[type="radio"],
@@ -187,6 +198,23 @@ body {
 
   .text-muted {
     color: var(--text-muted);
+  }
+
+  .text-danger {
+    color: var(--tone-danger);
+  }
+
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
   }
 
   .input-editorial {

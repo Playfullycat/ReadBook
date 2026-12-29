@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { VocabItemKind, VocabItemRecord } from '@readbook/shared';
@@ -15,11 +15,13 @@ import {
   Plus,
   Loader2,
   Sparkles,
-  Clock
+  Clock,
+  AlertCircle
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useTtsPlayer } from '../lib/tts';
 import { WordRootsPanel } from '../components/WordRootsPanel';
+import { useOverlayLayer } from '../hooks/useOverlayLayer';
 
 const KIND_LABELS: Record<VocabItemKind, { label: string; badgeBg: string; badgeText: string }> = {
   phrase: {
@@ -54,19 +56,20 @@ function formatNextReview(isoSql: string): { label: string; isDue: boolean } {
 }
 
 function highlightInContext(sentence: string, phrase: string) {
-  if (!sentence || !phrase) return sentence;
-  const idx = sentence.toLowerCase().indexOf(phrase.toLowerCase());
-  if (idx < 0) return sentence;
+  const normalized = sentence.replace(/\s+([.,!?;:])/g, '$1');
+  if (!normalized || !phrase) return normalized;
+  const idx = normalized.toLowerCase().indexOf(phrase.toLowerCase());
+  if (idx < 0) return normalized;
   return (
     <>
-      {sentence.slice(0, idx)}
+      {normalized.slice(0, idx)}
       <mark
         className="rounded px-1 py-0.5 font-semibold"
         style={{ backgroundColor: 'var(--phrase-bg)', color: 'var(--text-primary)' }}
       >
-        {sentence.slice(idx, idx + phrase.length)}
+        {normalized.slice(idx, idx + phrase.length)}
       </mark>
-      {sentence.slice(idx + phrase.length)}
+      {normalized.slice(idx + phrase.length)}
     </>
   );
 }
@@ -89,11 +92,14 @@ export function PhrasebookPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editMeaning, setEditMeaning] = useState('');
   const [editNote, setEditNote] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const [reviewQueue, setReviewQueue] = useState<VocabItemRecord[] | null>(null);
   const [reviewIndex, setReviewIndex] = useState(0);
   const [revealed, setRevealed] = useState(false);
   const [reviewedCount, setReviewedCount] = useState(0);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const reviewSessionRef = useRef(0);
 
   const booksQuery = useQuery({
     queryKey: ['books'],
@@ -113,6 +119,7 @@ export function PhrasebookPage() {
 
   const createMutation = useMutation({
     mutationFn: api.createVocabItem,
+    onMutate: () => setActionError(null),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['vocab'] });
       setAddOpen(false);
@@ -120,33 +127,57 @@ export function PhrasebookPage() {
       setAddMeaning('');
       setAddNote('');
       setAddContext('');
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : '添加词组失败');
     }
   });
 
   const updateMutation = useMutation({
     mutationFn: ({ id, meaning, note }: { id: string; meaning: string; note: string }) =>
       api.updateVocabItem(id, { meaning, note }),
+    onMutate: () => setActionError(null),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['vocab'] });
       setEditingId(null);
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : '更新词组失败');
     }
   });
 
   const deleteMutation = useMutation({
     mutationFn: api.deleteVocabItem,
+    onMutate: () => setActionError(null),
     onSuccess: () => {
+      setConfirmDeleteId(null);
       queryClient.invalidateQueries({ queryKey: ['vocab'] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : '删除词组失败');
     }
   });
 
   const reviewMutation = useMutation({
-    mutationFn: ({ id, quality }: { id: string; quality: 1 | 2 | 3 | 4 }) =>
-      api.reviewVocabItem(id, quality),
-    onSuccess: () => {
+    mutationFn: ({
+      id,
+      quality
+    }: {
+      id: string;
+      quality: 1 | 2 | 3 | 4;
+      sessionId: number;
+    }) => api.reviewVocabItem(id, quality),
+    onMutate: () => setActionError(null),
+    onSuccess: (_res, { sessionId }) => {
       queryClient.invalidateQueries({ queryKey: ['vocab'] });
+      if (sessionId !== reviewSessionRef.current) return;
       setReviewedCount((c) => c + 1);
       setRevealed(false);
       setReviewIndex((i) => i + 1);
+    },
+    onError: (err, { sessionId }) => {
+      if (sessionId !== reviewSessionRef.current) return;
+      setActionError(err instanceof Error ? err.message : '提交复习记录失败');
     }
   });
 
@@ -180,11 +211,23 @@ export function PhrasebookPage() {
   const startReview = () => {
     const queue = dueItems.length > 0 ? dueItems : items.slice(0, 15);
     if (queue.length === 0) return;
+    reviewSessionRef.current += 1;
+    reviewMutation.reset();
+    setActionError(null);
     setReviewQueue(queue);
     setReviewIndex(0);
     setRevealed(false);
     setReviewedCount(0);
   };
+
+  const closeReview = () => {
+    reviewSessionRef.current += 1;
+    reviewMutation.reset();
+    setReviewQueue(null);
+  };
+
+  useOverlayLayer(addOpen, () => setAddOpen(false), { lockScroll: true });
+  useOverlayLayer(Boolean(reviewQueue), closeReview, { lockScroll: true });
 
   const currentReviewItem =
     reviewQueue && reviewIndex < reviewQueue.length ? reviewQueue[reviewIndex] : null;
@@ -202,7 +245,10 @@ export function PhrasebookPage() {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={() => setAddOpen(true)}
+            onClick={() => {
+              createMutation.reset();
+              setAddOpen(true);
+            }}
             className="btn-secondary"
           >
             <Plus className="w-4 h-4" />
@@ -213,15 +259,32 @@ export function PhrasebookPage() {
             type="button"
             disabled={items.length === 0}
             onClick={startReview}
-            className="btn-primary"
+            className="btn-primary whitespace-nowrap"
           >
-            <RotateCw className="w-4 h-4" />
-            <span>
+            <RotateCw className="w-4 h-4 shrink-0" />
+            <span className="whitespace-nowrap">
               {stats.dueCount > 0 ? `复习待回顾 (${stats.dueCount})` : '自由闪卡复习'}
             </span>
           </button>
         </div>
       </header>
+
+      {actionError && (
+        <div className="rounded-xl px-4 py-2.5 border border-red-500/30 bg-red-500/10 text-red-600 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span className="break-words">{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="关闭错误提示"
+            className="p-1 rounded hover:bg-black/10 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         <div className="surface-card rounded-2xl p-4">
@@ -360,7 +423,7 @@ export function PhrasebookPage() {
                 key={item.id}
                 className="surface-card rounded-2xl p-5 space-y-3 transition-colors"
               >
-                <div className="flex items-start justify-between gap-3">
+                <div className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-3">
                   <div className="space-y-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <h3 className="font-reading-serif text-lg font-bold m-0">{item.text}</h3>
@@ -416,14 +479,27 @@ export function PhrasebookPage() {
                             <Check className="w-3.5 h-3.5" />
                             <span>保存</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingId(null)}
-                            className="btn-secondary py-1 px-2.5 text-xs"
-                          >
-                            取消
-                          </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            updateMutation.reset();
+                            setEditingId(null);
+                          }}
+                          className="btn-secondary py-1 px-2.5 text-xs"
+                        >
+                          取消
+                        </button>
                         </div>
+                        {updateMutation.error && (
+                          <div className="text-xs text-red-600 flex items-center gap-1.5">
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {updateMutation.error instanceof Error
+                                ? updateMutation.error.message
+                                : '更新词组失败'}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <>
@@ -434,35 +510,61 @@ export function PhrasebookPage() {
                   </div>
 
                   <div className="flex flex-col items-end gap-2 shrink-0">
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1 flex-wrap justify-end">
                       <button
                         type="button"
                         onClick={() => speak(item.text)}
                         title="朗读"
-                        className="p-1.5 rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer"
+                        aria-label={`朗读 ${item.text}`}
+                        className="min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-lg text-secondary hover:text-primary hover:bg-black/5 cursor-pointer"
                       >
                         <Volume2 className="w-4 h-4" />
                       </button>
                       <button
                         type="button"
                         onClick={() => {
+                          updateMutation.reset();
+                          setConfirmDeleteId(null);
                           setEditingId(item.id);
                           setEditMeaning(item.meaning);
                           setEditNote(item.note);
                         }}
                         title="编辑释义与笔记"
-                        className="p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
+                        aria-label={`编辑 ${item.text} 的释义与笔记`}
+                        className="min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
                       >
                         <Pencil className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => deleteMutation.mutate(item.id)}
-                        title="删除"
-                        className="p-1.5 rounded-lg text-muted hover:text-red-600 hover:bg-red-500/10 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {confirmDeleteId === item.id ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={deleteMutation.isPending}
+                            onClick={() => deleteMutation.mutate(item.id)}
+                            className="min-h-8 px-2 py-1 rounded-lg text-xs font-semibold hover:bg-red-500/10 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                            style={{ color: 'var(--tone-danger)' }}
+                          >
+                            {deleteMutation.isPending ? '删除中...' : '确认删除'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="min-h-8 px-2 py-1 rounded-lg text-xs text-muted hover:text-primary hover:bg-black/5 cursor-pointer whitespace-nowrap"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(item.id)}
+                          title="删除"
+                          aria-label={`删除 ${item.text}`}
+                          className="min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-lg text-muted hover:text-red-600 hover:bg-red-500/10 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1" title={`掌握度 ${item.masteryLevel}/5`}>
@@ -527,77 +629,118 @@ export function PhrasebookPage() {
 
       {addOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45"
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/45"
           onClick={() => setAddOpen(false)}
         >
           <div
-            className="surface-card rounded-2xl p-6 max-w-md w-full space-y-4 shadow-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label="手动收藏词组或意群"
+            className="surface-card rounded-2xl p-5 sm:p-6 max-w-md w-full max-h-[90dvh] overflow-y-auto space-y-4 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-bold">手动收藏词组 / 意群</h3>
               <button
                 type="button"
                 onClick={() => setAddOpen(false)}
-                className="p-1 text-muted hover:text-primary cursor-pointer"
+                aria-label="关闭弹窗"
+                className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="space-y-3">
-              <div className="grid grid-cols-3 gap-1.5">
-                {(
-                  [
-                    { id: 'phrase', label: '词组' },
-                    { id: 'chunk', label: '意群' },
-                    { id: 'word', label: '单词' }
-                  ] as const
-                ).map((k) => (
-                  <button
-                    key={k.id}
-                    type="button"
-                    onClick={() => setAddKind(k.id)}
-                    className="py-1.5 rounded-lg text-xs font-medium border cursor-pointer"
-                    style={{
-                      borderColor:
-                        addKind === k.id ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                      backgroundColor:
-                        addKind === k.id ? 'var(--accent-soft)' : 'var(--bg-canvas)'
-                    }}
-                  >
-                    {k.label}
-                  </button>
-                ))}
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium text-secondary">类型</span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'phrase', label: '词组' },
+                      { id: 'chunk', label: '意群' },
+                      { id: 'word', label: '单词' }
+                    ] as const
+                  ).map((k) => (
+                    <button
+                      key={k.id}
+                      type="button"
+                      onClick={() => setAddKind(k.id)}
+                      className="py-1.5 rounded-lg text-xs font-medium border cursor-pointer"
+                      style={{
+                        borderColor:
+                          addKind === k.id ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                        backgroundColor:
+                          addKind === k.id ? 'var(--accent-soft)' : 'var(--bg-canvas)'
+                      }}
+                    >
+                      {k.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <input
-                type="text"
-                value={addText}
-                onChange={(e) => setAddText(e.target.value)}
-                placeholder="英文表达（如 meeting group / in light of）"
-                className="input-editorial"
-              />
-              <input
-                type="text"
-                value={addMeaning}
-                onChange={(e) => setAddMeaning(e.target.value)}
-                placeholder="中文语境释义"
-                className="input-editorial"
-              />
-              <input
-                type="text"
-                value={addNote}
-                onChange={(e) => setAddNote(e.target.value)}
-                placeholder="用法提示（选填）"
-                className="input-editorial"
-              />
-              <textarea
-                rows={2}
-                value={addContext}
-                onChange={(e) => setAddContext(e.target.value)}
-                placeholder="所在英文例句（选填）"
-                className="input-editorial resize-none"
-              />
+              <div className="space-y-1.5">
+                <label htmlFor="add-vocab-text" className="block text-xs font-medium text-secondary">
+                  英文表达
+                </label>
+                <input
+                  id="add-vocab-text"
+                  type="text"
+                  value={addText}
+                  onChange={(e) => setAddText(e.target.value)}
+                  placeholder="例如：meeting group / in light of"
+                  className="input-editorial"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="add-vocab-meaning" className="block text-xs font-medium text-secondary">
+                  中文语境释义
+                </label>
+                <input
+                  id="add-vocab-meaning"
+                  type="text"
+                  value={addMeaning}
+                  onChange={(e) => setAddMeaning(e.target.value)}
+                  placeholder="填写当前语境下的中文释义"
+                  className="input-editorial"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="add-vocab-note" className="block text-xs font-medium text-secondary">
+                  用法提示（选填）
+                </label>
+                <input
+                  id="add-vocab-note"
+                  type="text"
+                  value={addNote}
+                  onChange={(e) => setAddNote(e.target.value)}
+                  placeholder="例如：常见搭配或语气说明"
+                  className="input-editorial"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="add-vocab-context" className="block text-xs font-medium text-secondary">
+                  所在英文例句（选填）
+                </label>
+                <textarea
+                  id="add-vocab-context"
+                  rows={2}
+                  value={addContext}
+                  onChange={(e) => setAddContext(e.target.value)}
+                  placeholder="粘贴包含该表达的原句"
+                  className="input-editorial resize-none"
+                />
+              </div>
             </div>
+            {createMutation.error && (
+              <div className="rounded-xl px-3 py-2 border border-red-500/30 bg-red-500/10 text-red-600 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span className="break-words">
+                  {createMutation.error instanceof Error
+                    ? createMutation.error.message
+                    : '添加词组失败'}
+                </span>
+              </div>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -634,14 +777,17 @@ export function PhrasebookPage() {
 
       {reviewQueue && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]"
-          onClick={() => setReviewQueue(null)}
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]"
+          onClick={closeReview}
         >
           <div
-            className="surface-card rounded-2xl p-6 sm:p-8 max-w-lg w-full shadow-2xl space-y-6"
+            role="dialog"
+            aria-modal="true"
+            aria-label="SM-2 词组闪卡复习"
+            className="surface-card rounded-2xl p-5 sm:p-8 max-w-lg w-full max-h-[90dvh] overflow-y-auto shadow-2xl space-y-6"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: 'var(--accent-primary)' }}>
                 <Sparkles className="w-4 h-4" />
                 <span>SM-2 词组闪卡复习</span>
@@ -652,8 +798,9 @@ export function PhrasebookPage() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setReviewQueue(null)}
-                  className="p-1 text-muted hover:text-primary cursor-pointer"
+                  onClick={closeReview}
+                  aria-label="关闭复习窗口"
+                  className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -719,6 +866,17 @@ export function PhrasebookPage() {
                         />
                       )}
 
+                    {reviewMutation.error && (
+                      <div className="rounded-xl px-3 py-2 border border-red-500/30 bg-red-500/10 text-red-600 text-xs flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                        <span className="break-words">
+                          {reviewMutation.error instanceof Error
+                            ? reviewMutation.error.message
+                            : '提交复习记录失败'}
+                        </span>
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-4 gap-2">
                       {(
                         [
@@ -733,7 +891,11 @@ export function PhrasebookPage() {
                           type="button"
                           disabled={reviewMutation.isPending}
                           onClick={() =>
-                            reviewMutation.mutate({ id: currentReviewItem.id, quality: btn.q })
+                            reviewMutation.mutate({
+                              id: currentReviewItem.id,
+                              quality: btn.q,
+                              sessionId: reviewSessionRef.current
+                            })
                           }
                           className="rounded-xl py-2.5 px-2 border text-center cursor-pointer hover:opacity-90 transition-opacity"
                           style={{
@@ -774,7 +936,7 @@ export function PhrasebookPage() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setReviewQueue(null)}
+                  onClick={closeReview}
                   className="btn-primary"
                 >
                   返回词组本

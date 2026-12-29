@@ -54,7 +54,20 @@ export function createTtsRoutes(ttsService: TtsService): Hono {
     const body = await c.req.json().catch(() => ({}));
     const parsed = ttsTestRequestSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json({ error: parsed.error.issues[0]?.message || 'TTS 测试参数无效' }, 400);
+      return c.json(
+        {
+          ok: false,
+          provider:
+            body &&
+            typeof body === 'object' &&
+            typeof (body as { provider?: unknown }).provider === 'string'
+              ? (body as { provider: string }).provider
+              : 'browser',
+          latencyMs: 0,
+          error: parsed.error.issues[0]?.message || 'TTS 测试参数无效'
+        },
+        400
+      );
     }
 
     const result = await ttsService.testConnection(parsed.data);

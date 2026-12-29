@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { BookDetail, PreprocessMode, PreprocessScope } from '@readbook/shared';
 import {
@@ -12,6 +12,7 @@ import {
   Check
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useOverlayLayer } from '../hooks/useOverlayLayer';
 
 interface ImportBookModalProps {
   open: boolean;
@@ -59,15 +60,6 @@ export function ImportBookModal({ open, onClose, onImported }: ImportBookModalPr
   const [preprocessChapterCount, setPreprocessChapterCount] = useState(3);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
   const fileMutation = useMutation({
     mutationFn: api.importFileBook,
     onSuccess: (res) => {
@@ -92,6 +84,16 @@ export function ImportBookModal({ open, onClose, onImported }: ImportBookModalPr
     }
   });
 
+  const isSubmitting = fileMutation.isPending || textMutation.isPending;
+
+  useOverlayLayer(
+    open,
+    () => {
+      if (!isSubmitting) onClose();
+    },
+    { lockScroll: true }
+  );
+
   const resetForm = () => {
     setSelectedFile(null);
     setFileTitle('');
@@ -104,7 +106,9 @@ export function ImportBookModal({ open, onClose, onImported }: ImportBookModalPr
 
   if (!open) return null;
 
-  const isSubmitting = fileMutation.isPending || textMutation.isPending;
+  const handleClose = () => {
+    if (!isSubmitting) onClose();
+  };
 
   const handleSelectFile = (file: File | undefined) => {
     if (!file) return;
@@ -156,16 +160,18 @@ export function ImportBookModal({ open, onClose, onImported }: ImportBookModalPr
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-[2px]"
-      onClick={onClose}
+      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/45 backdrop-blur-[2px]"
+      onClick={handleClose}
     >
       <div
-        className="surface-card rounded-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto shadow-xl"
+        role="dialog"
+        aria-modal="true"
+        aria-label="导入新书或文章"
+        className="surface-card rounded-2xl w-full max-w-2xl max-h-[90dvh] flex flex-col overflow-hidden shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
         <div
-          className="flex items-center justify-between px-6 py-4 border-b sticky top-0 z-10"
+          className="shrink-0 flex items-center justify-between px-5 sm:px-6 py-4 border-b"
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         >
           <div>
@@ -176,16 +182,17 @@ export function ImportBookModal({ open, onClose, onImported }: ImportBookModalPr
           </div>
           <button
             type="button"
-            onClick={onClose}
+            disabled={isSubmitting}
+            onClick={handleClose}
             aria-label="关闭弹窗"
-            className="p-2 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer transition-colors"
+            className="min-w-8 min-h-8 inline-flex items-center justify-center p-2 rounded-lg text-muted hover:text-primary hover:bg-black/5 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-5">
-          {/* Tabs */}
+        <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
           <div
             className="grid grid-cols-2 gap-1.5 p-1 rounded-xl"
             style={{ backgroundColor: 'var(--bg-subtle)' }}
@@ -407,7 +414,7 @@ export function ImportBookModal({ open, onClose, onImported }: ImportBookModalPr
                       style={{
                         borderColor: active ? 'var(--accent-primary)' : 'var(--border-strong)',
                         backgroundColor: active ? 'var(--accent-primary)' : 'transparent',
-                        color: '#fff'
+                        color: 'var(--accent-contrast)'
                       }}
                     >
                       {active && <Check className="w-2.5 h-2.5" />}
@@ -479,10 +486,13 @@ export function ImportBookModal({ open, onClose, onImported }: ImportBookModalPr
               <span>{errorMsg}</span>
             </div>
           )}
+          </div>
 
-          {/* Footer Actions */}
-          <div className="flex items-center justify-end gap-3 pt-2">
-            <button type="button" onClick={onClose} className="btn-secondary">
+          <div
+            className="shrink-0 border-t px-5 py-3.5 flex items-center justify-end gap-3"
+            style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+          >
+            <button type="button" disabled={isSubmitting} onClick={handleClose} className="btn-secondary">
               取消
             </button>
             <button type="submit" disabled={isSubmitting} className="btn-primary">

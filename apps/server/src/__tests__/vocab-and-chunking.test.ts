@@ -182,4 +182,46 @@ describe('Stage 4: Manual Chunking Critique & SM-2 Phrasebook APIs', () => {
       dbCtx.close();
     }
   });
+
+  it('caps SM-2 intervals across consecutive Easy reviews, sanitizes non-finite state, and nullifies stale book/chapter IDs', async () => {
+    let state = { repetitions: 0, ease: 2.5, intervalDays: 1, masteryLevel: 0 };
+    for (let i = 0; i < 15; i++) {
+      const next = computeSm2Schedule(state, 4);
+      expect(Number.isFinite(next.intervalDays)).toBe(true);
+      expect(next.intervalDays).toBeLessThanOrEqual(3650);
+      expect(next.nextReviewAtSql).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+      state = next;
+    }
+
+    const sanitized = computeSm2Schedule(
+      { repetitions: Number.NaN, ease: Number.POSITIVE_INFINITY, intervalDays: Number.NaN, masteryLevel: -2 },
+      3
+    );
+    expect(sanitized.ease).toBe(2.5);
+    expect(sanitized.intervalDays).toBe(1);
+    expect(sanitized.repetitions).toBe(1);
+
+    const config = loadConfig({ dbPath: ':memory:', envAuthPassword: null });
+    const dbCtx = createDatabase(':memory:');
+    const { app } = createAppWithServices({ config, dbCtx });
+    try {
+      const res = await app.request('/api/vocab', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: 'stale ref phrase',
+          kind: 'phrase',
+          meaning: '失效关联测试',
+          bookId: 'missing-book-id',
+          chapterId: 'missing-chapter-id'
+        })
+      });
+      expect(res.status).toBe(201);
+      const body = await res.json();
+      expect(body.item.bookId).toBeNull();
+      expect(body.item.chapterId).toBeNull();
+    } finally {
+      dbCtx.close();
+    }
+  });
 });

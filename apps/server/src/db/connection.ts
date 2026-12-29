@@ -16,18 +16,25 @@ function initializeConnection(dbPath: string): {
   schemaVersion: number;
 } {
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA busy_timeout = 5000;');
+  try {
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec('PRAGMA busy_timeout = 5000;');
 
-  let journalMode = 'memory';
-  if (dbPath !== ':memory:') {
-    const row = db.prepare('PRAGMA journal_mode = WAL;').get() as { journal_mode?: string } | undefined;
-    journalMode = String(row?.journal_mode ?? 'wal').toLowerCase();
-    db.exec('PRAGMA synchronous = NORMAL;');
+    let journalMode = 'memory';
+    if (dbPath !== ':memory:') {
+      const row = db.prepare('PRAGMA journal_mode = WAL;').get() as { journal_mode?: string } | undefined;
+      journalMode = String(row?.journal_mode ?? 'wal').toLowerCase();
+      db.exec('PRAGMA synchronous = NORMAL;');
+    }
+
+    const schemaVersion = runMigrations(db);
+    return { db, journalMode, schemaVersion };
+  } catch (err) {
+    try {
+      db.close();
+    } catch {}
+    throw err;
   }
-
-  const schemaVersion = runMigrations(db);
-  return { db, journalMode, schemaVersion };
 }
 
 export function createDatabase(dbPath: string): DatabaseContext {
@@ -54,6 +61,7 @@ export function createDatabase(dbPath: string): DatabaseContext {
     reopen() {
       if (!closed) {
         state.db.close();
+        closed = true;
       }
       state = initializeConnection(dbPath);
       closed = false;

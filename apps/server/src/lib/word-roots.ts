@@ -70,18 +70,17 @@ function ensureWordRootsIndex(): WordRootsIndex {
   if (cachedIndex) return cachedIndex;
 
   const words = new Map<string, PackedWordEntry>();
-  cachedIndex = { origins: [], morphemes: [], words };
-
   const assetPath = resolveWordRootsAssetPath();
   if (!assetPath) {
+    cachedIndex = { origins: [], morphemes: [], words };
     return cachedIndex;
   }
 
   const rawJson = zlib.gunzipSync(fs.readFileSync(assetPath)).toString('utf8');
   const parsed = JSON.parse(rawJson) as RawWordRootsAssetV2;
 
-  cachedIndex.origins = Array.isArray(parsed.origins) ? parsed.origins : [];
-  cachedIndex.morphemes = Array.isArray(parsed.morphemes) ? parsed.morphemes : [];
+  const origins = Array.isArray(parsed.origins) ? parsed.origins : [];
+  const morphemes = Array.isArray(parsed.morphemes) ? parsed.morphemes : [];
 
   if (parsed.words && typeof parsed.words === 'object') {
     for (const [word, entry] of Object.entries(parsed.words)) {
@@ -93,6 +92,7 @@ function ensureWordRootsIndex(): WordRootsIndex {
     }
   }
 
+  cachedIndex = { origins, morphemes, words };
   return cachedIndex;
 }
 
